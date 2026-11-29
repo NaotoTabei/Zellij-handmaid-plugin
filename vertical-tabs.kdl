@@ -31,6 +31,8 @@ layout {
     }
 
     tab name="PowerShell" focus=true {
-        pane focus=true
+        pane command="powershell.exe" close_on_exit=true focus=true {
+            args "-NoExit" "-Command" "$__zvt_p=(Get-Command prompt -ErrorAction SilentlyContinue).ScriptBlock; function global:prompt { try { [Environment]::CurrentDirectory = (Get-Location -PSProvider FileSystem).ProviderPath } catch {}; if ($__zvt_p) { & $__zvt_p } else { 'PS ' + $PWD + '> ' } }"
+        }
     }
 }

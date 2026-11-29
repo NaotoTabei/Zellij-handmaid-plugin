@@ -1,21 +1,35 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use zellij_tile::prelude::*;
+use zellij_tile::shim::plugin_api::event::{
+    ProtobufEvent, ProtobufEventPayload, ProtobufEventType,
+};
+use zellij_tile::shim::plugin_api::key::{
+    ProtobufKey, ProtobufKeyModifier, ProtobufMainKey, ProtobufNamedKey,
+};
+use zellij_tile::shim::prost::Message;
 
 const DEFAULT_SIDEBAR_WIDTH: usize = 24;
 const SLIM_SIDEBAR_WIDTH: usize = 7;
-const COMPACT_WIDTH_THRESHOLD: usize = 11;
 const MIN_SIDEBAR_COLS: usize = 6;
+const MIN_EXPANDED_COLS: usize = 17;
 const MAX_SIDEBAR_COLS: usize = 80;
 const MIN_SIDEBAR_PERCENT: usize = 5;
 const MAX_SIDEBAR_PERCENT: usize = 50;
+const BASE_SIDEBAR_PERCENT: usize = 8;
+const RESIZE_STEP_PERCENT: usize = 5;
 const MIN_NATIVE_SHRINK_PERCENT: usize = 10;
-const MAX_RESIZE_GOAL_STEPS: usize = 12;
+const CWD_POLL_INTERVAL_SECS: f64 = 2.0;
 
 const DEFAULT_PLUGIN_LOCATION: &str =
     "file:C:/Users/pjwqd/AppData/Roaming/Zellij/data/plugins/vertical-tabs.wasm";
 const DEFAULT_ELLIPSIS: &str = "…";
+const DEFAULT_STATE_LAYOUT_NAME: &str = "vertical-tabs-state";
+const MAX_SAVED_TABS: usize = 64;
+const MAX_PENDING_LAUNCHES: usize = 16;
+const POWERSHELL_CWD_SYNC_MARKER: &str = "$__zvt_p=";
+const POWERSHELL_CWD_SYNC_SCRIPT: &str = "$__zvt_p=(Get-Command prompt -ErrorAction SilentlyContinue).ScriptBlock; function global:prompt { try { [Environment]::CurrentDirectory = (Get-Location -PSProvider FileSystem).ProviderPath } catch {}; if ($__zvt_p) { & $__zvt_p } else { 'PS ' + $PWD + '> ' } }";
 
 // ANSI color palette (256-color, readable on both dark and light terminals)
 const RESET: &str = "\x1b[0m";
@@ -92,27 +106,28 @@ struct RenameState {
     buffer: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ResizeGoal {
-    target_cols: usize,
-    direction: Resize,
-    prev_cols: usize,
-    steps_left: usize,
-}
-
 #[derive(Debug, Clone)]
 struct SlotState {
     role: SlotRole,
     rows: usize,
     cols: usize,
+    base_percent: usize,
+    current_steps: usize,
     hover: Option<(usize, usize)>,
-    resize_goal: Option<ResizeGoal>,
     observed_step_cols: Option<usize>,
     initial_width_fitted: bool,
+    synced_width_epoch: u64,
+    cursor_visible: bool,
 }
 
 impl SlotState {
     fn new(role: SlotRole) -> Self {
+        Self::new_with_base(role, BASE_SIDEBAR_PERCENT)
+    }
+
+    fn new_with_base(role: SlotRole, base_percent: usize) -> Self {
+        let snapped_steps = snap_percent_to_steps(base_percent);
+        let normalized_base = steps_to_percent(snapped_steps);
         Self {
             role,
             rows: 24,
@@ -120,10 +135,13 @@ impl SlotState {
                 SlotRole::Slim => SLIM_SIDEBAR_WIDTH,
                 SlotRole::Main => DEFAULT_SIDEBAR_WIDTH,
             },
+            base_percent: normalized_base,
+            current_steps: snapped_steps,
             hover: None,
-            resize_goal: None,
             observed_step_cols: None,
             initial_width_fitted: false,
+            synced_width_epoch: 0,
+            cursor_visible: false,
         }
     }
 }
@@ -136,6 +154,43 @@ struct ControlBarLayout {
     shrink_end: usize,
     grow_start: usize,
     grow_end: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SavedTab {
+    name: String,
+    command: String,
+    args: Vec<String>,
+    cwd: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct PersistedState {
+    width_cols: Option<usize>,
+    width_percent: Option<usize>,
+    collapsed: Option<bool>,
+    tabs: Vec<SavedTab>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LiveTabMeta {
+    command: String,
+    args: Vec<String>,
+    cwd: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingLaunch {
+    tab_id: Option<usize>,
+    name: String,
+    meta: LiveTabMeta,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListEntry {
+    LiveTab(usize),
+    DormantHeader { count: usize },
+    DormantTab(usize),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,6 +209,14 @@ enum RowKind {
     },
     TabItem {
         tab_idx: usize,
+        close_start_col: usize,
+        close_end_col: usize,
+    },
+    DormantHeader {
+        count: usize,
+    },
+    DormantTabItem {
+        dormant_idx: usize,
         close_start_col: usize,
         close_end_col: usize,
     },
@@ -197,12 +260,272 @@ struct VerticalTabsPlugin {
     dropdown_open: bool,
     scroll_offset: usize,
 
+    shared_main_cols: Option<usize>,
+    shared_main_percent: Option<usize>,
+    shared_main_screen_cols: Option<usize>,
+    shared_resize_steps: Option<usize>,
+    width_sync_epoch: u64,
+    pending_master_resize_slot: Option<SlotId>,
+
     permissions_granted: bool,
     last_active_tab_id: Option<usize>,
     renaming: Option<RenameState>,
+
+    // Dormant tab persistence (Way B-2: browser-style suspended tabs, click to wake)
+    persist_disabled: bool,
+    state_layout_name: String,
+    state_loaded: bool,
+    pane_manifest_seen: bool,
+    last_pane_manifest: Option<PaneManifest>,
+    last_saved_kdl: String,
+    dormant_tabs: Vec<SavedTab>,
+    live_tab_meta: BTreeMap<usize, LiveTabMeta>,
+    pane_to_tab: BTreeMap<u32, usize>,
+    tab_primary_pane: BTreeMap<usize, u32>,
+    pane_cwds: BTreeMap<u32, String>,
+    pending_launches: Vec<PendingLaunch>,
+    cwd_timer_armed: bool,
 }
 
-register_shared_plugin!(VerticalTabsPlugin);
+// Custom shared plugin exports equivalent to `register_shared_plugin!(VerticalTabsPlugin)`,
+// with Unicode-preserving decoding for `Key` / `InterceptedKeyPress` events to work around
+// zellij-utils 0.46.1 truncating non-ASCII key characters via `char_index as u8 as char`.
+thread_local! {
+    static STATE: std::cell::RefCell<VerticalTabsPlugin> =
+        std::cell::RefCell::new(Default::default());
+}
+
+fn main() {
+    std::panic::set_hook(Box::new(|info| {
+        zellij_tile::shim::report_panic(info);
+    }));
+}
+
+#[no_mangle]
+pub fn zellij_shared_plugin() {}
+
+#[no_mangle]
+fn load() {
+    STATE.with(|state| {
+        use std::convert::TryFrom;
+        use zellij_tile::shim::plugin_api::action::ProtobufPluginConfiguration;
+        let protobuf_bytes: Vec<u8> = zellij_tile::shim::protobuf_bytes_from_stdin().unwrap();
+        let protobuf_configuration: ProtobufPluginConfiguration =
+            ProtobufPluginConfiguration::decode(protobuf_bytes.as_slice()).unwrap();
+        let plugin_configuration: BTreeMap<String, String> =
+            BTreeMap::try_from(&protobuf_configuration).unwrap();
+        <VerticalTabsPlugin as ZellijSharedPlugin>::load(
+            &mut *state.borrow_mut(),
+            plugin_configuration,
+        );
+    });
+}
+
+#[no_mangle]
+pub fn shared_update() -> i32 {
+    let context = zellij_tile::read_shared_context();
+    let event = {
+        let protobuf_bytes: Vec<u8> = zellij_tile::shim::protobuf_bytes_from_stdin().unwrap();
+        match decode_event_preserving_unicode(&protobuf_bytes) {
+            Ok(event) => event,
+            Err(e) => {
+                eprintln!("Skipping an event this plugin cannot read: {}", e);
+                return zellij_tile::write_render_request(Default::default());
+            }
+        }
+    };
+    let render = STATE.with(|state| {
+        <VerticalTabsPlugin as ZellijSharedPlugin>::update(&mut *state.borrow_mut(), event, context)
+    });
+    zellij_tile::write_render_request(render)
+}
+
+#[no_mangle]
+pub fn shared_pipe() -> i32 {
+    let context = zellij_tile::read_shared_context();
+    let protobuf_bytes: Vec<u8> = zellij_tile::shim::protobuf_bytes_from_stdin().unwrap();
+    let Some(pipe_message) =
+        zellij_tile::shim::plugin_api::pipe_message::pipe_message_from_protobuf_bytes(
+            &protobuf_bytes,
+        )
+    else {
+        return zellij_tile::write_render_request(Default::default());
+    };
+    let render = STATE.with(|state| {
+        <VerticalTabsPlugin as ZellijSharedPlugin>::pipe(
+            &mut *state.borrow_mut(),
+            pipe_message,
+            context,
+        )
+    });
+    zellij_tile::write_render_request(render)
+}
+
+#[no_mangle]
+pub fn shared_render(rows: i32, cols: i32, slot_id: i32, client_id: i32) {
+    STATE.with(|state| {
+        <VerticalTabsPlugin as ZellijSharedPlugin>::render(
+            &mut *state.borrow_mut(),
+            rows as usize,
+            cols as usize,
+            slot_id as u32,
+            client_id as u32,
+        );
+    });
+}
+
+#[no_mangle]
+pub fn slot_added() {
+    let slot = zellij_tile::read_shared_slot();
+    STATE.with(|state| {
+        <VerticalTabsPlugin as ZellijSharedPlugin>::slot_added(&mut *state.borrow_mut(), slot);
+    });
+}
+
+#[no_mangle]
+pub fn slot_removed(slot_id: i32) {
+    STATE.with(|state| {
+        <VerticalTabsPlugin as ZellijSharedPlugin>::slot_removed(
+            &mut *state.borrow_mut(),
+            slot_id as u32,
+        );
+    });
+}
+
+#[no_mangle]
+pub fn client_connected(client_id: i32) {
+    STATE.with(|state| {
+        <VerticalTabsPlugin as ZellijSharedPlugin>::client_connected(
+            &mut *state.borrow_mut(),
+            client_id as u32,
+        );
+    });
+}
+
+#[no_mangle]
+pub fn client_disconnected(client_id: i32) {
+    STATE.with(|state| {
+        <VerticalTabsPlugin as ZellijSharedPlugin>::client_disconnected(
+            &mut *state.borrow_mut(),
+            client_id as u32,
+        );
+    });
+}
+
+#[no_mangle]
+pub fn plugin_version() {
+    println!("{}", VERSION);
+}
+
+#[no_mangle]
+pub fn zellij_plugin_contract() {}
+
+fn decode_event_preserving_unicode(bytes: &[u8]) -> Result<Event, &'static str> {
+    if let Ok(pb_event) = ProtobufEvent::decode(bytes) {
+        match ProtobufEventType::try_from(pb_event.name).ok() {
+            Some(ProtobufEventType::Key) => {
+                return match pb_event.payload {
+                    Some(ProtobufEventPayload::KeyPayload(pb_key)) => {
+                        Ok(Event::Key(decode_key_preserving_unicode(pb_key)?))
+                    }
+                    _ => Err("Malformed payload for the Key Event"),
+                };
+            }
+            Some(ProtobufEventType::InterceptedKeyPress) => {
+                return match pb_event.payload {
+                    Some(ProtobufEventPayload::KeyPayload(pb_key)) => Ok(
+                        Event::InterceptedKeyPress(decode_key_preserving_unicode(pb_key)?),
+                    ),
+                    _ => Err("Malformed payload for the InterceptedKeyPress Event"),
+                };
+            }
+            _ => {}
+        }
+    }
+    zellij_tile::shim::plugin_api::event::event_from_protobuf_bytes(bytes)
+}
+
+fn decode_key_preserving_unicode(
+    protobuf_key: ProtobufKey,
+) -> Result<KeyWithModifier, &'static str> {
+    let bare_key = match protobuf_key.main_key.ok_or("Key must have main_key")? {
+        ProtobufMainKey::Char(code_point) => {
+            let ch = u32::try_from(code_point)
+                .ok()
+                .and_then(char::from_u32)
+                .ok_or("invalid_unicode_char")?;
+            BareKey::Char(ch)
+        }
+        ProtobufMainKey::Key(key_index) => {
+            let named = ProtobufNamedKey::try_from(key_index)
+                .ok()
+                .ok_or("invalid_key")?;
+            named_key_to_bare_key(named)
+        }
+    };
+
+    let mut key_modifiers = BTreeSet::new();
+    if let Some(main_modifier) = protobuf_key.modifier {
+        key_modifiers.insert(decode_key_modifier(main_modifier)?);
+    }
+    for key_modifier in protobuf_key.additional_modifiers {
+        key_modifiers.insert(decode_key_modifier(key_modifier)?);
+    }
+
+    Ok(KeyWithModifier {
+        bare_key,
+        key_modifiers,
+    })
+}
+
+fn decode_key_modifier(raw: i32) -> Result<KeyModifier, &'static str> {
+    match ProtobufKeyModifier::try_from(raw)
+        .ok()
+        .ok_or("invalid key modifier")?
+    {
+        ProtobufKeyModifier::Ctrl => Ok(KeyModifier::Ctrl),
+        ProtobufKeyModifier::Alt => Ok(KeyModifier::Alt),
+        ProtobufKeyModifier::Shift => Ok(KeyModifier::Shift),
+        ProtobufKeyModifier::Super => Ok(KeyModifier::Super),
+    }
+}
+
+fn named_key_to_bare_key(named_key: ProtobufNamedKey) -> BareKey {
+    match named_key {
+        ProtobufNamedKey::PageDown => BareKey::PageDown,
+        ProtobufNamedKey::PageUp => BareKey::PageUp,
+        ProtobufNamedKey::LeftArrow => BareKey::Left,
+        ProtobufNamedKey::DownArrow => BareKey::Down,
+        ProtobufNamedKey::UpArrow => BareKey::Up,
+        ProtobufNamedKey::RightArrow => BareKey::Right,
+        ProtobufNamedKey::Home => BareKey::Home,
+        ProtobufNamedKey::End => BareKey::End,
+        ProtobufNamedKey::Backspace => BareKey::Backspace,
+        ProtobufNamedKey::Delete => BareKey::Delete,
+        ProtobufNamedKey::Insert => BareKey::Insert,
+        ProtobufNamedKey::F1 => BareKey::F(1),
+        ProtobufNamedKey::F2 => BareKey::F(2),
+        ProtobufNamedKey::F3 => BareKey::F(3),
+        ProtobufNamedKey::F4 => BareKey::F(4),
+        ProtobufNamedKey::F5 => BareKey::F(5),
+        ProtobufNamedKey::F6 => BareKey::F(6),
+        ProtobufNamedKey::F7 => BareKey::F(7),
+        ProtobufNamedKey::F8 => BareKey::F(8),
+        ProtobufNamedKey::F9 => BareKey::F(9),
+        ProtobufNamedKey::F10 => BareKey::F(10),
+        ProtobufNamedKey::F11 => BareKey::F(11),
+        ProtobufNamedKey::F12 => BareKey::F(12),
+        ProtobufNamedKey::Tab => BareKey::Tab,
+        ProtobufNamedKey::Esc => BareKey::Esc,
+        ProtobufNamedKey::CapsLock => BareKey::CapsLock,
+        ProtobufNamedKey::ScrollLock => BareKey::ScrollLock,
+        ProtobufNamedKey::PrintScreen => BareKey::PrintScreen,
+        ProtobufNamedKey::Pause => BareKey::Pause,
+        ProtobufNamedKey::Menu => BareKey::Menu,
+        ProtobufNamedKey::NumLock => BareKey::NumLock,
+        ProtobufNamedKey::Enter => BareKey::Enter,
+    }
+}
 
 impl VerticalTabsPlugin {
     fn ensure_initialized(&mut self) {
@@ -215,6 +538,9 @@ impl VerticalTabsPlugin {
         if self.ellipsis.is_empty() {
             self.ellipsis = DEFAULT_ELLIPSIS.to_string();
         }
+        if self.state_layout_name.is_empty() {
+            self.state_layout_name = DEFAULT_STATE_LAYOUT_NAME.to_string();
+        }
         if self.default_profile_idx >= self.profiles.len() {
             self.default_profile_idx = 0;
         }
@@ -225,11 +551,13 @@ impl VerticalTabsPlugin {
         self.config_loaded = true;
         self.profiles = parse_profiles(&configuration);
 
-        self.sidebar_width = configuration
-            .get("sidebar_width")
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|&w| w >= MIN_SIDEBAR_COLS)
-            .unwrap_or(DEFAULT_SIDEBAR_WIDTH);
+        if self.shared_main_cols.is_none() {
+            self.sidebar_width = configuration
+                .get("sidebar_width")
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|&w| w >= MIN_SIDEBAR_COLS)
+                .unwrap_or(DEFAULT_SIDEBAR_WIDTH);
+        }
 
         self.wheel_mode = configuration
             .get("wheel_mode")
@@ -241,6 +569,20 @@ impl VerticalTabsPlugin {
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| DEFAULT_ELLIPSIS.to_string());
+
+        if let Some(raw_persist) = configuration.get("persist_tabs") {
+            let lowered = raw_persist.trim().to_ascii_lowercase();
+            self.persist_disabled = matches!(lowered.as_str(), "false" | "0" | "off" | "no");
+        }
+
+        if let Some(layout_name) = configuration
+            .get("state_layout")
+            .and_then(|v| sanitize_layout_name(v))
+        {
+            self.state_layout_name = layout_name;
+        } else if self.state_layout_name.is_empty() {
+            self.state_layout_name = DEFAULT_STATE_LAYOUT_NAME.to_string();
+        }
 
         if let Some(loc) = configuration
             .get("plugin_location")
@@ -267,7 +609,7 @@ impl VerticalTabsPlugin {
             return;
         }
         for &slot_id in self.slots.keys() {
-            if let Some(pane_info) = get_pane_info(PaneId::Plugin(slot_id)) {
+            if let Some(pane_info) = host_get_pane_info(PaneId::Plugin(slot_id)) {
                 if let Some(url) = pane_info.plugin_url {
                     let normalized = normalize_plugin_location(&url);
                     if !normalized.is_empty() {
@@ -287,7 +629,7 @@ impl VerticalTabsPlugin {
             SlotRole::Main => self.collapsed,
             SlotRole::Slim => !self.collapsed,
         };
-        let _ = set_collapsed_slot(slot_id, should_collapse);
+        host_set_collapsed_slot(slot_id, should_collapse);
     }
 
     fn sync_all_slots_collapsed(&self) {
@@ -298,7 +640,7 @@ impl VerticalTabsPlugin {
                 SlotRole::Slim => self.collapsed,
             };
             if should_show {
-                let _ = set_collapsed_slot(slot_id, false);
+                host_set_collapsed_slot(slot_id, false);
             }
         }
         for (&slot_id, slot) in &self.slots {
@@ -307,7 +649,7 @@ impl VerticalTabsPlugin {
                 SlotRole::Slim => !self.collapsed,
             };
             if should_hide {
-                let _ = set_collapsed_slot(slot_id, true);
+                host_set_collapsed_slot(slot_id, true);
             }
         }
     }
@@ -316,23 +658,47 @@ impl VerticalTabsPlugin {
         let rename_slot = self.renaming.as_ref().map(|r| r.slot_id);
         for &slot_id in self.slots.keys() {
             if Some(slot_id) != rename_slot {
-                let _ = set_selectable_slot(slot_id, false);
+                host_set_selectable_slot(slot_id, false);
             }
         }
     }
 
     fn set_collapsed(&mut self, collapsed: bool) {
+        if self.renaming.is_some() {
+            self.finish_rename(false);
+        }
         self.collapsed = collapsed;
         self.dropdown_open = false;
+        self.pending_master_resize_slot = None;
         for slot in self.slots.values_mut() {
-            slot.resize_goal = None;
             slot.hover = None;
         }
         self.sync_all_slots_collapsed();
+        if !collapsed {
+            let target_steps = self.target_expanded_steps();
+            self.shared_resize_steps = Some(target_steps);
+            self.shared_main_percent = Some(steps_to_percent(target_steps));
+            self.width_sync_epoch = self.width_sync_epoch.saturating_add(1);
+            let main_ids: Vec<SlotId> = self
+                .slots
+                .iter()
+                .filter(|(_, s)| s.role == SlotRole::Main)
+                .map(|(&id, _)| id)
+                .collect();
+            // Expanding a collapsed slot resets it to its layout base_percent in Zellij.
+            // Re-apply the exact step delta from each slot's base_percent to target_steps.
+            for id in main_ids {
+                if let Some(slot) = self.slots.get_mut(&id) {
+                    slot.current_steps = snap_percent_to_steps(slot.base_percent);
+                }
+                self.sync_slot_to_steps(id, target_steps);
+            }
+        }
         if self.permissions_granted {
             self.sync_all_slots_unselectable();
             move_focus(Direction::Right);
         }
+        self.persist_state_if_ready();
     }
 
     fn active_tab(&self) -> Option<&TabInfo> {
@@ -361,6 +727,9 @@ impl VerticalTabsPlugin {
     }
 
     fn active_main_width(&self) -> usize {
+        if let Some(target) = self.desired_main_cols_for_screen() {
+            return target;
+        }
         self.slots
             .values()
             .filter(|s| s.role == SlotRole::Main && s.cols > 0)
@@ -373,6 +742,142 @@ impl VerticalTabsPlugin {
         self.slots.values().any(|s| s.role == SlotRole::Slim)
     }
 
+    fn live_slot_cols(&self, slot_id: SlotId) -> usize {
+        if self.permissions_granted {
+            if let Some(info) = host_get_pane_info(PaneId::Plugin(slot_id)) {
+                if info.pane_columns > 0 {
+                    return info.pane_columns;
+                }
+            }
+        }
+        self.slots.get(&slot_id).map(|s| s.cols).unwrap_or(0)
+    }
+
+    fn observed_or_estimated_step(&self, slot_id: SlotId) -> usize {
+        self.slots
+            .get(&slot_id)
+            .and_then(|s| s.observed_step_cols)
+            .or_else(|| {
+                self.slots
+                    .values()
+                    .filter(|s| s.role == SlotRole::Main)
+                    .find_map(|s| s.observed_step_cols)
+            })
+            .unwrap_or_else(|| estimate_resize_step(self.screen_cols()))
+            .max(1)
+    }
+
+    fn current_resize_steps(&self) -> usize {
+        if let Some(steps) = self.shared_resize_steps {
+            return steps;
+        }
+        if let Some(pct) = self.shared_main_percent {
+            return snap_percent_to_steps(pct);
+        }
+        if self.has_known_screen_cols() {
+            let screen_cols = self.screen_cols();
+            let desired = self.sidebar_width.max(MIN_EXPANDED_COLS);
+            let min_usable = min_usable_steps_for_screen(screen_cols);
+            let max_steps = max_steps_for_screen(screen_cols);
+            return snap_percent_to_steps(width_to_percent(desired, screen_cols))
+                .clamp(min_usable, max_steps);
+        }
+        0
+    }
+
+    fn target_expanded_steps(&self) -> usize {
+        let base = self.current_resize_steps();
+        if self.has_known_screen_cols() {
+            let screen_cols = self.screen_cols();
+            let min_usable = min_usable_steps_for_screen(screen_cols);
+            let max_steps = max_steps_for_screen(screen_cols);
+            base.clamp(min_usable, max_steps)
+        } else {
+            base
+        }
+    }
+
+    fn effective_sidebar_percent(&self) -> usize {
+        steps_to_percent(self.target_expanded_steps())
+    }
+
+    fn sync_slot_to_steps(&mut self, slot_id: SlotId, target_steps: usize) {
+        let current_steps = {
+            let Some(slot) = self.slots.get(&slot_id) else {
+                return;
+            };
+            if slot.role != SlotRole::Main {
+                return;
+            }
+            slot.current_steps
+        };
+
+        if target_steps > current_steps {
+            for _ in 0..(target_steps - current_steps) {
+                self.send_resize_step(slot_id, Resize::Increase);
+            }
+        } else if current_steps > target_steps {
+            for _ in 0..(current_steps - target_steps) {
+                self.send_resize_step(slot_id, Resize::Decrease);
+            }
+        }
+
+        let epoch = self.width_sync_epoch;
+        if let Some(slot) = self.slots.get_mut(&slot_id) {
+            slot.current_steps = target_steps;
+            slot.synced_width_epoch = epoch;
+            slot.initial_width_fitted = true;
+        }
+    }
+
+    fn desired_main_cols_for_screen(&self) -> Option<usize> {
+        if self.shared_resize_steps.is_some() || self.shared_main_percent.is_some() {
+            let pct = steps_to_percent(self.current_resize_steps());
+            let current_screen = self.screen_cols();
+            if self.shared_main_screen_cols == Some(current_screen) {
+                if let Some(cols) = self.shared_main_cols {
+                    return Some(cols);
+                }
+            }
+            if self.has_known_screen_cols() {
+                return Some(
+                    percent_to_cols(pct, current_screen)
+                        .clamp(MIN_SIDEBAR_COLS, self.max_allowed_width()),
+                );
+            }
+            if let Some(cols) = self.shared_main_cols {
+                return Some(cols);
+            }
+        }
+        let cols = self.shared_main_cols?;
+        let current_screen = self.screen_cols();
+        if self.shared_main_screen_cols == Some(current_screen) {
+            return Some(cols);
+        }
+        Some(cols)
+    }
+
+    fn record_shared_main_width(&mut self, cols: usize) {
+        if cols == 0 {
+            return;
+        }
+        let screen_cols = self.screen_cols();
+        self.sidebar_width = cols;
+        self.shared_main_cols = Some(cols);
+        self.shared_main_screen_cols = Some(screen_cols);
+        let pct = if let Some(steps) = self.shared_resize_steps {
+            steps_to_percent(steps)
+        } else if self.has_known_screen_cols() {
+            let snapped = snap_percent_to_steps(width_to_percent(cols, screen_cols));
+            self.shared_resize_steps = Some(snapped);
+            steps_to_percent(snapped)
+        } else {
+            steps_to_percent(0)
+        };
+        self.shared_main_percent = Some(pct);
+        self.persist_state_if_ready();
+    }
+
     fn send_resize_step(&self, slot_id: SlotId, resize: Resize) {
         let strategy = ResizeStrategy {
             resize,
@@ -382,72 +887,121 @@ impl VerticalTabsPlugin {
         resize_pane_with_id(strategy, PaneId::Plugin(slot_id));
     }
 
-    fn start_resize_toward(&mut self, slot_id: SlotId, target_cols: usize) {
+    fn grow_all_main_slots(&mut self, source_slot_id: SlotId) {
+        if self.renaming.is_some() {
+            self.finish_rename(false);
+        }
+        let source_cols = self.live_slot_cols(source_slot_id);
         let screen_cols = self.screen_cols();
         let max_cols = self.max_allowed_width();
-        let Some(slot) = self.slots.get_mut(&slot_id) else {
-            return;
-        };
-        if slot.role != SlotRole::Main {
+        let current_steps = self.current_resize_steps();
+        let max_steps = max_steps_for_screen(screen_cols);
+        if source_cols == 0 || source_cols >= max_cols || current_steps >= max_steps {
             return;
         }
-        let cols = slot.cols;
-        let clamped_target = target_cols.clamp(MIN_SIDEBAR_COLS, max_cols);
-        let step = slot
-            .observed_step_cols
-            .unwrap_or_else(|| estimate_resize_step(screen_cols))
-            .max(1);
 
-        let Some(direction) = should_take_step_toward(cols, clamped_target, step) else {
-            slot.resize_goal = None;
-            return;
-        };
+        let next_steps = (current_steps + 1).min(max_steps);
+        let step = self.observed_or_estimated_step(source_slot_id);
+        let expected_cols = source_cols.saturating_add(step).min(max_cols);
 
-        slot.resize_goal = Some(ResizeGoal {
-            target_cols: clamped_target,
-            direction,
-            prev_cols: cols,
-            steps_left: MAX_RESIZE_GOAL_STEPS.saturating_sub(1),
-        });
-        self.send_resize_step(slot_id, direction);
+        self.width_sync_epoch = self.width_sync_epoch.saturating_add(1);
+        self.shared_resize_steps = Some(next_steps);
+        self.shared_main_percent = Some(steps_to_percent(next_steps));
+        self.record_shared_main_width(expected_cols);
+        self.pending_master_resize_slot = Some(source_slot_id);
+
+        let main_ids: Vec<SlotId> = self
+            .slots
+            .iter()
+            .filter(|(_, s)| s.role == SlotRole::Main)
+            .map(|(&id, _)| id)
+            .collect();
+
+        for id in main_ids {
+            self.sync_slot_to_steps(id, next_steps);
+            if id != source_slot_id {
+                if let Some(slot) = self.slots.get_mut(&id) {
+                    slot.cols = expected_cols;
+                }
+            }
+        }
     }
 
-    fn advance_resize_goal_on_render(&mut self, slot_id: SlotId, cols: usize) {
+    /// Shrinks all `Main` slots by one step together, or collapses all tabs into the slim rail
+    /// if shrinking further would hit Zellij's native floor or compress the control bar below
+    /// `MIN_EXPANDED_COLS` (guaranteeing `[+]` can never disappear).
+    /// Returns `true` if the sidebar transitioned to collapsed mode.
+    fn shrink_all_main_slots(&mut self, source_slot_id: SlotId) -> bool {
+        if self.renaming.is_some() {
+            self.finish_rename(false);
+        }
+        let source_cols = self.live_slot_cols(source_slot_id);
         let screen_cols = self.screen_cols();
-        let next_step = {
-            let Some(slot) = self.slots.get_mut(&slot_id) else {
-                return;
-            };
-            let Some(mut goal) = slot.resize_goal else {
-                return;
-            };
-            if cols == goal.prev_cols || goal.steps_left == 0 {
-                slot.resize_goal = None;
-                return;
-            }
-            let step = slot
-                .observed_step_cols
-                .unwrap_or_else(|| estimate_resize_step(screen_cols))
-                .max(1);
-            let next_dir = should_take_step_toward(cols, goal.target_cols, step);
-            if next_dir == Some(goal.direction) {
-                goal.prev_cols = cols;
-                goal.steps_left = goal.steps_left.saturating_sub(1);
-                slot.resize_goal = Some(goal);
-                Some(goal.direction)
-            } else {
-                slot.resize_goal = None;
-                None
-            }
+        let current_steps = self.current_resize_steps();
+        let min_usable = if self.has_known_screen_cols() {
+            min_usable_steps_for_screen(screen_cols)
+        } else {
+            0
+        };
+        let next_steps = current_steps.saturating_sub(1);
+        let predicted_cols = if self.has_known_screen_cols() {
+            percent_to_cols(steps_to_percent(next_steps), screen_cols)
+        } else {
+            source_cols.saturating_sub(self.observed_or_estimated_step(source_slot_id))
         };
 
-        if let Some(dir) = next_step {
-            self.send_resize_step(slot_id, dir);
+        let hits_floor = current_steps == 0
+            || !can_shrink_natively(source_cols, screen_cols)
+            || (self.has_known_screen_cols()
+                && (current_steps <= min_usable || predicted_cols < MIN_EXPANDED_COLS));
+
+        if hits_floor {
+            if self.has_slim_peer() {
+                // Keep shared_resize_steps at a usable expanded width so [>|] always restores cleanly
+                let restore_steps = current_steps.max(min_usable);
+                self.shared_resize_steps = Some(restore_steps);
+                self.shared_main_percent = Some(steps_to_percent(restore_steps));
+                self.set_collapsed(true);
+                return true;
+            }
+            return false;
         }
+
+        let step = self.observed_or_estimated_step(source_slot_id);
+        let expected_cols = source_cols
+            .saturating_sub(step)
+            .max(MIN_EXPANDED_COLS);
+
+        self.width_sync_epoch = self.width_sync_epoch.saturating_add(1);
+        self.shared_resize_steps = Some(next_steps);
+        self.shared_main_percent = Some(steps_to_percent(next_steps));
+        self.record_shared_main_width(expected_cols);
+        self.pending_master_resize_slot = Some(source_slot_id);
+
+        let main_ids: Vec<SlotId> = self
+            .slots
+            .iter()
+            .filter(|(_, s)| s.role == SlotRole::Main)
+            .map(|(&id, _)| id)
+            .collect();
+
+        for id in main_ids {
+            self.sync_slot_to_steps(id, next_steps);
+            if id != source_slot_id {
+                if let Some(slot) = self.slots.get_mut(&id) {
+                    slot.cols = expected_cols;
+                }
+            }
+        }
+
+        false
     }
 
     fn maybe_fit_initial_width(&mut self, slot_id: SlotId, cols: usize) {
         if !self.permissions_granted || cols == 0 || !self.has_known_screen_cols() {
+            return;
+        }
+        if !self.persist_disabled && !self.state_loaded {
             return;
         }
         let should_fit = self
@@ -457,11 +1011,65 @@ impl VerticalTabsPlugin {
         if !should_fit {
             return;
         }
-        if let Some(slot) = self.slots.get_mut(&slot_id) {
-            slot.initial_width_fitted = true;
+        let target_steps = self.target_expanded_steps();
+        if self.shared_resize_steps.is_none() {
+            self.shared_resize_steps = Some(target_steps);
+            self.shared_main_percent = Some(steps_to_percent(target_steps));
         }
         if !self.collapsed {
-            self.start_resize_toward(slot_id, self.sidebar_width);
+            self.sync_slot_to_steps(slot_id, target_steps);
+        } else if let Some(slot) = self.slots.get_mut(&slot_id) {
+            slot.initial_width_fitted = true;
+            slot.synced_width_epoch = self.width_sync_epoch;
+        }
+    }
+
+    fn maybe_sync_slot_to_shared_width(&mut self, slot_id: SlotId, cols: usize) {
+        if !self.permissions_granted
+            || self.collapsed
+            || cols == 0
+            || self.pending_master_resize_slot == Some(slot_id)
+        {
+            return;
+        }
+        let epoch = self.width_sync_epoch;
+        let target_steps = self.target_expanded_steps();
+        let needs_sync = self.slots.get(&slot_id).is_some_and(|s| {
+            s.role == SlotRole::Main
+                && (s.synced_width_epoch < epoch || s.current_steps != target_steps)
+        });
+        if !needs_sync {
+            return;
+        }
+        self.sync_slot_to_steps(slot_id, target_steps);
+    }
+
+    fn build_list_entries(&self) -> Vec<ListEntry> {
+        let extra = if self.dormant_tabs.is_empty() {
+            0
+        } else {
+            1 + self.dormant_tabs.len()
+        };
+        let mut entries = Vec::with_capacity(self.tabs.len() + extra);
+        for tab_idx in 0..self.tabs.len() {
+            entries.push(ListEntry::LiveTab(tab_idx));
+        }
+        if !self.dormant_tabs.is_empty() {
+            entries.push(ListEntry::DormantHeader {
+                count: self.dormant_tabs.len(),
+            });
+            for dormant_idx in 0..self.dormant_tabs.len() {
+                entries.push(ListEntry::DormantTab(dormant_idx));
+            }
+        }
+        entries
+    }
+
+    fn list_entry_count(&self) -> usize {
+        if self.dormant_tabs.is_empty() {
+            self.tabs.len()
+        } else {
+            self.tabs.len() + 1 + self.dormant_tabs.len()
         }
     }
 
@@ -517,9 +1125,11 @@ impl VerticalTabsPlugin {
             plan_rows.push(RowKind::Separator);
         }
 
+        let entries = self.build_list_entries();
+        let total_entries = entries.len();
         let list_rows = rows.saturating_sub(plan_rows.len() + reserved_bottom);
-        let window = compute_tab_window(self.tabs.len(), list_rows, self.scroll_offset);
-        let is_overflowing = self.tabs.len() > list_rows && list_rows > 0;
+        let window = compute_tab_window(total_entries, list_rows, self.scroll_offset);
+        let is_overflowing = total_entries > list_rows && list_rows > 0;
 
         if window.hidden_above > 0 && plan_rows.len() + reserved_bottom < rows {
             plan_rows.push(RowKind::OverflowUp {
@@ -533,13 +1143,24 @@ impl VerticalTabsPlugin {
             close_button_cols(inner_cols)
         };
         for offset in 0..window.visible_count {
-            let tab_idx = window.scroll_offset + offset;
-            if tab_idx < self.tabs.len() && plan_rows.len() + reserved_bottom < rows {
-                plan_rows.push(RowKind::TabItem {
-                    tab_idx,
-                    close_start_col,
-                    close_end_col,
-                });
+            let entry_idx = window.scroll_offset + offset;
+            if let Some(&entry) = entries.get(entry_idx) {
+                if plan_rows.len() + reserved_bottom < rows {
+                    let row_kind = match entry {
+                        ListEntry::LiveTab(tab_idx) => RowKind::TabItem {
+                            tab_idx,
+                            close_start_col,
+                            close_end_col,
+                        },
+                        ListEntry::DormantHeader { count } => RowKind::DormantHeader { count },
+                        ListEntry::DormantTab(dormant_idx) => RowKind::DormantTabItem {
+                            dormant_idx,
+                            close_start_col,
+                            close_end_col,
+                        },
+                    };
+                    plan_rows.push(row_kind);
+                }
             }
         }
 
@@ -571,16 +1192,12 @@ impl VerticalTabsPlugin {
 
     fn ensure_active_visible(&mut self, rows: usize, cols: usize, compact: bool) {
         let plan = self.compute_layout(rows, cols, compact);
+        let total = self.list_entry_count();
         if let Some(active_idx) = self.active_tab_index() {
-            self.scroll_offset = adjust_scroll_for_active(
-                self.tabs.len(),
-                plan.list_rows,
-                self.scroll_offset,
-                active_idx,
-            );
-        } else {
             self.scroll_offset =
-                clamp_scroll_offset(self.tabs.len(), plan.list_rows, self.scroll_offset);
+                adjust_scroll_for_active(total, plan.list_rows, self.scroll_offset, active_idx);
+        } else {
+            self.scroll_offset = clamp_scroll_offset(total, plan.list_rows, self.scroll_offset);
         }
     }
 
@@ -595,15 +1212,91 @@ impl VerticalTabsPlugin {
             .values()
             .find(|s| s.role == preferred_role && s.rows > 0)
             .or_else(|| self.slots.values().find(|s| s.rows > 0))
-            .map(|s| {
-                (
-                    s.rows,
-                    s.cols,
-                    s.role == SlotRole::Slim || s.cols <= COMPACT_WIDTH_THRESHOLD,
-                )
-            })
+            .map(|s| (s.rows, s.cols, s.role == SlotRole::Slim))
             .unwrap_or((24, DEFAULT_SIDEBAR_WIDTH, self.collapsed));
         self.ensure_active_visible(dims.0, dims.1, dims.2);
+    }
+
+    fn launch_tab_with_meta(
+        &mut self,
+        tab_name: &str,
+        command: &str,
+        args: &[String],
+        cwd: Option<&str>,
+    ) {
+        self.ensure_initialized();
+        if self.renaming.is_some() {
+            self.finish_rename(false);
+        }
+        self.dropdown_open = false;
+
+        let plugin_location = self.resolved_plugin_location();
+        let current_cols = self.active_main_width();
+        let width_percent = self.effective_sidebar_percent();
+
+        let mut next_config = self.raw_config.clone();
+        next_config.insert("role".to_string(), "main".to_string());
+        next_config.insert("sidebar_width".to_string(), current_cols.to_string());
+        next_config.insert("base_percent".to_string(), width_percent.to_string());
+
+        let normalized_cwd = cwd
+            .map(normalize_cwd_path)
+            .filter(|c| !c.is_empty());
+
+        let kdl = build_tab_layout_with_cwd(
+            tab_name,
+            command,
+            args,
+            normalized_cwd.as_deref(),
+            &plugin_location,
+            width_percent,
+            &next_config,
+        );
+        #[cfg_attr(not(target_arch = "wasm32"), allow(unused_mut))]
+        let mut created_ids = host_new_tabs_with_layout(&kdl);
+        #[cfg_attr(not(target_arch = "wasm32"), allow(unused_mut))]
+        let mut effective_cwd = normalized_cwd;
+
+        // Fallback once without `cwd` if launching with a stale/removed directory failed on WASM
+        #[cfg(target_arch = "wasm32")]
+        if created_ids.is_empty() && effective_cwd.is_some() {
+            let fallback_kdl = build_tab_layout_with_cwd(
+                tab_name,
+                command,
+                args,
+                None,
+                &plugin_location,
+                width_percent,
+                &next_config,
+            );
+            created_ids = host_new_tabs_with_layout(&fallback_kdl);
+            effective_cwd = None;
+        }
+
+        let meta = LiveTabMeta {
+            command: command.to_string(),
+            args: args.to_vec(),
+            cwd: effective_cwd,
+        };
+
+        if let Some(&created_tab_id) = created_ids.first() {
+            self.live_tab_meta.insert(created_tab_id, meta.clone());
+            self.pending_launches.push(PendingLaunch {
+                tab_id: Some(created_tab_id),
+                name: tab_name.to_string(),
+                meta,
+            });
+        } else {
+            self.pending_launches.push(PendingLaunch {
+                tab_id: None,
+                name: tab_name.to_string(),
+                meta,
+            });
+        }
+        if self.pending_launches.len() > MAX_PENDING_LAUNCHES {
+            let excess = self.pending_launches.len() - MAX_PENDING_LAUNCHES;
+            self.pending_launches.drain(0..excess);
+        }
     }
 
     fn open_profile_tab(&mut self, profile_idx: usize) {
@@ -611,19 +1304,476 @@ impl VerticalTabsPlugin {
         let Some(profile) = self.profiles.get(profile_idx).cloned() else {
             return;
         };
-        self.dropdown_open = false;
+        self.launch_tab_with_meta(&profile.name, &profile.command, &profile.args, None);
+    }
 
-        let plugin_location = self.resolved_plugin_location();
-        let current_cols = self.active_main_width();
-        let screen_cols = self.screen_cols();
-        let width_percent = width_to_percent(current_cols, screen_cols);
+    fn wake_dormant_tab(&mut self, dormant_idx: usize) -> bool {
+        if dormant_idx >= self.dormant_tabs.len() {
+            return false;
+        }
+        let saved = self.dormant_tabs.remove(dormant_idx);
+        let fallback_cmd = self
+            .profiles
+            .get(self.default_profile_idx)
+            .or_else(|| self.profiles.first())
+            .map(|p| p.command.as_str())
+            .unwrap_or("powershell.exe")
+            .to_string();
+        let cmd = if saved.command.trim().is_empty() {
+            fallback_cmd
+        } else {
+            saved.command
+        };
+        self.launch_tab_with_meta(&saved.name, &cmd, &saved.args, saved.cwd.as_deref());
+        self.persist_state_if_ready();
+        true
+    }
 
-        let mut next_config = self.raw_config.clone();
-        next_config.insert("role".to_string(), "main".to_string());
-        next_config.insert("sidebar_width".to_string(), current_cols.to_string());
+    fn dismiss_dormant_tab(&mut self, dormant_idx: usize) -> bool {
+        if dormant_idx >= self.dormant_tabs.len() {
+            return false;
+        }
+        self.dormant_tabs.remove(dormant_idx);
+        self.persist_state_if_ready();
+        true
+    }
 
-        let kdl = build_new_tab_layout(&profile, &plugin_location, width_percent, &next_config);
-        let _created = new_tabs_with_layout(&kdl);
+    fn default_command_and_args(&self) -> (String, Vec<String>) {
+        self.profiles
+            .get(self.default_profile_idx)
+            .or_else(|| self.profiles.first())
+            .map(|p| (p.command.clone(), p.args.clone()))
+            .unwrap_or_else(|| ("powershell.exe".to_string(), Vec::new()))
+    }
+
+    fn resolve_live_tab_meta(&self, tab: &TabInfo) -> LiveTabMeta {
+        if let Some(meta) = self.live_tab_meta.get(&tab.tab_id) {
+            let mut resolved = meta.clone();
+            if resolved.cwd.is_none() {
+                if let Some(&pane_id) = self.tab_primary_pane.get(&tab.tab_id) {
+                    resolved.cwd = self.pane_cwds.get(&pane_id).cloned();
+                }
+            }
+            if resolved.command.trim().is_empty() {
+                let (cmd, args) = self.default_command_and_args();
+                resolved.command = cmd;
+                if resolved.args.is_empty() {
+                    resolved.args = args;
+                }
+            }
+            return resolved;
+        }
+
+        let (command, args) = self
+            .profiles
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(tab.name.trim()))
+            .map(|p| (p.command.clone(), p.args.clone()))
+            .unwrap_or_else(|| self.default_command_and_args());
+        let cwd = self
+            .tab_primary_pane
+            .get(&tab.tab_id)
+            .and_then(|pane_id| self.pane_cwds.get(pane_id).cloned());
+        LiveTabMeta { command, args, cwd }
+    }
+
+    fn build_persisted_state(&self) -> PersistedState {
+        let mut saved_tabs = Vec::new();
+        let mut live_ids = BTreeSet::new();
+
+        for tab in &self.tabs {
+            live_ids.insert(tab.tab_id);
+            let meta = self.resolve_live_tab_meta(tab);
+            saved_tabs.push(SavedTab {
+                name: tab.name.clone(),
+                command: meta.command,
+                args: meta.args,
+                cwd: meta.cwd,
+            });
+        }
+
+        // Keep tabs that were just launched (e.g. woke from dormant) until TabUpdate confirms them
+        for pending in &self.pending_launches {
+            if let Some(id) = pending.tab_id {
+                if live_ids.contains(&id) {
+                    continue;
+                }
+            }
+            saved_tabs.push(SavedTab {
+                name: pending.name.clone(),
+                command: pending.meta.command.clone(),
+                args: pending.meta.args.clone(),
+                cwd: pending.meta.cwd.clone(),
+            });
+        }
+
+        for dormant in &self.dormant_tabs {
+            saved_tabs.push(dormant.clone());
+        }
+
+        if saved_tabs.len() > MAX_SAVED_TABS {
+            saved_tabs.truncate(MAX_SAVED_TABS);
+        }
+
+        let width_cols = self.shared_main_cols.or_else(|| {
+            if self.sidebar_width >= MIN_SIDEBAR_COLS && self.sidebar_width != DEFAULT_SIDEBAR_WIDTH
+            {
+                Some(self.sidebar_width)
+            } else {
+                None
+            }
+        });
+
+        PersistedState {
+            width_cols,
+            width_percent: self.shared_main_percent,
+            collapsed: Some(self.collapsed),
+            tabs: saved_tabs,
+        }
+    }
+
+    fn persist_state_if_ready(&mut self) {
+        if self.persist_disabled || !self.permissions_granted || !self.state_loaded {
+            return;
+        }
+        self.persist_state_inner(false);
+    }
+
+    fn persist_state_force(&mut self) {
+        if self.persist_disabled || !self.permissions_granted {
+            return;
+        }
+        if !self.state_loaded {
+            self.maybe_load_persisted_state(true);
+        }
+        self.persist_state_inner(true);
+    }
+
+    fn persist_state_inner(&mut self, force: bool) {
+        let state = self.build_persisted_state();
+        if state.tabs.is_empty() {
+            return;
+        }
+        let kdl = serialize_persisted_state_kdl(&state);
+        if !force && kdl == self.last_saved_kdl {
+            return;
+        }
+        let layout_name = if self.state_layout_name.is_empty() {
+            DEFAULT_STATE_LAYOUT_NAME.to_string()
+        } else {
+            self.state_layout_name.clone()
+        };
+        match host_save_layout(&layout_name, &kdl, true) {
+            Ok(()) => {
+                self.last_saved_kdl = kdl;
+            }
+            Err(err) => {
+                eprintln!(
+                    "vertical-tabs: save_layout({layout_name}) failed: {err}"
+                );
+            }
+        }
+    }
+
+    fn maybe_load_persisted_state(&mut self, allow_without_pane_manifest: bool) -> bool {
+        if self.state_loaded || !self.permissions_granted || self.tabs.is_empty() {
+            return false;
+        }
+        if self.persist_disabled {
+            self.state_loaded = true;
+            return false;
+        }
+        if !allow_without_pane_manifest && !self.pane_manifest_seen {
+            return false;
+        }
+
+        let layout_name = if self.state_layout_name.is_empty() {
+            DEFAULT_STATE_LAYOUT_NAME.to_string()
+        } else {
+            self.state_layout_name.clone()
+        };
+
+        match host_dump_layout(&layout_name) {
+            Ok(raw_kdl) => {
+                let parsed = parse_persisted_state_kdl(&raw_kdl);
+                self.apply_loaded_persisted_state(parsed, raw_kdl);
+                true
+            }
+            Err(_) => {
+                self.state_loaded = true;
+                self.persist_state_if_ready();
+                false
+            }
+        }
+    }
+
+    fn apply_loaded_persisted_state(&mut self, state: PersistedState, raw_kdl: String) {
+        if let Some(pct) = state
+            .width_percent
+            .filter(|&p| (MIN_SIDEBAR_PERCENT..=MAX_SIDEBAR_PERCENT).contains(&p))
+        {
+            let snapped_steps = snap_percent_to_steps(pct);
+            self.shared_resize_steps = Some(snapped_steps);
+            self.shared_main_percent = Some(steps_to_percent(snapped_steps));
+            self.shared_main_screen_cols = None;
+            if let Some(cols) = state
+                .width_cols
+                .filter(|&c| (MIN_SIDEBAR_COLS..=MAX_SIDEBAR_COLS).contains(&c))
+            {
+                self.sidebar_width = cols;
+                self.shared_main_cols = Some(cols);
+            }
+            self.width_sync_epoch = self.width_sync_epoch.saturating_add(1);
+        } else if let Some(cols) = state
+            .width_cols
+            .filter(|&c| (MIN_SIDEBAR_COLS..=MAX_SIDEBAR_COLS).contains(&c))
+        {
+            self.sidebar_width = cols;
+            self.shared_main_cols = Some(cols);
+            self.shared_main_screen_cols = if self.has_known_screen_cols() {
+                let snapped = snap_percent_to_steps(width_to_percent(cols, self.screen_cols()));
+                self.shared_resize_steps = Some(snapped);
+                self.shared_main_percent = Some(steps_to_percent(snapped));
+                Some(self.screen_cols())
+            } else {
+                None
+            };
+            self.width_sync_epoch = self.width_sync_epoch.saturating_add(1);
+        }
+
+        if state.collapsed == Some(true) && self.has_slim_peer() {
+            self.collapsed = true;
+            self.sync_all_slots_collapsed();
+        }
+
+        // Deduplicate against currently running startup live tab(s)
+        let live_sigs: Vec<SavedTab> = self
+            .tabs
+            .iter()
+            .map(|tab| {
+                let meta = self.resolve_live_tab_meta(tab);
+                SavedTab {
+                    name: tab.name.clone(),
+                    command: meta.command,
+                    args: meta.args,
+                    cwd: meta.cwd,
+                }
+            })
+            .collect();
+        let mut matched_live = vec![false; live_sigs.len()];
+        let mut dormant = Vec::new();
+        for saved in state.tabs {
+            if let Some(idx) = live_sigs
+                .iter()
+                .enumerate()
+                .position(|(i, live)| !matched_live[i] && saved_tab_matches_live(&saved, live))
+            {
+                matched_live[idx] = true;
+            } else {
+                dormant.push(saved);
+            }
+        }
+
+        self.dormant_tabs = dormant;
+        self.last_saved_kdl = raw_kdl;
+        self.state_loaded = true;
+    }
+
+    fn reconcile_live_tabs(&mut self, previous_tab_ids: &BTreeSet<usize>) {
+        let current_ids: BTreeSet<usize> = self.tabs.iter().map(|t| t.tab_id).collect();
+
+        // Remove metadata for closed tabs
+        self.live_tab_meta.retain(|id, _| current_ids.contains(id));
+        self.tab_primary_pane
+            .retain(|id, _| current_ids.contains(id));
+        self.pane_to_tab
+            .retain(|_, tab_id| current_ids.contains(tab_id));
+        let active_panes: BTreeSet<u32> = self.pane_to_tab.keys().copied().collect();
+        self.pane_cwds.retain(|pane_id, _| active_panes.contains(pane_id));
+
+        // Attach pending launch metadata to newly created tabs
+        for tab in &self.tabs {
+            if previous_tab_ids.contains(&tab.tab_id) {
+                continue;
+            }
+            if let Some(pos) = self
+                .pending_launches
+                .iter()
+                .position(|p| p.tab_id == Some(tab.tab_id))
+            {
+                let pending = self.pending_launches.remove(pos);
+                self.live_tab_meta
+                    .entry(tab.tab_id)
+                    .or_insert(pending.meta);
+            } else if let Some(pos) = self
+                .pending_launches
+                .iter()
+                .position(|p| p.tab_id.is_none() && p.name == tab.name)
+            {
+                let pending = self.pending_launches.remove(pos);
+                self.live_tab_meta.insert(tab.tab_id, pending.meta);
+            } else if let Some(pos) = self.pending_launches.iter().position(|p| p.tab_id.is_none())
+            {
+                let pending = self.pending_launches.remove(pos);
+                self.live_tab_meta.insert(tab.tab_id, pending.meta);
+            }
+        }
+
+        // Clear any pending launch whose explicit tab_id is now live
+        self.pending_launches
+            .retain(|p| p.tab_id.is_none_or(|id| !current_ids.contains(&id)));
+    }
+
+    fn handle_pane_update(&mut self, manifest: PaneManifest) -> bool {
+        self.last_pane_manifest = Some(manifest);
+        self.apply_cached_pane_manifest()
+    }
+
+    fn apply_cached_pane_manifest(&mut self) -> bool {
+        if self.tabs.is_empty() {
+            return false;
+        }
+        let Some(manifest) = self.last_pane_manifest.clone() else {
+            return false;
+        };
+        self.pane_manifest_seen = true;
+        let mut changed = false;
+
+        let tab_by_pos: BTreeMap<usize, TabInfo> = self
+            .tabs
+            .iter()
+            .map(|t| (t.position, t.clone()))
+            .collect();
+
+        for (tab_pos, panes) in &manifest.panes {
+            let Some(tab) = tab_by_pos.get(tab_pos) else {
+                continue;
+            };
+
+            let mut primary: Option<&PaneInfo> = None;
+            for pane in panes {
+                if pane.is_plugin || pane.exited {
+                    continue;
+                }
+                self.pane_to_tab.insert(pane.id, tab.tab_id);
+                let better = match primary {
+                    None => true,
+                    Some(cur) => {
+                        let cur_score =
+                            (usize::from(!cur.is_floating) * 2) + usize::from(cur.is_focused);
+                        let next_score =
+                            (usize::from(!pane.is_floating) * 2) + usize::from(pane.is_focused);
+                        next_score > cur_score
+                    }
+                };
+                if better {
+                    primary = Some(pane);
+                }
+            }
+
+            if let Some(primary_pane) = primary {
+                self.tab_primary_pane.insert(tab.tab_id, primary_pane.id);
+                if self.permissions_granted {
+                    if let Some(cwd) = self.detect_pane_cwd(primary_pane.id) {
+                        self.pane_cwds.insert(primary_pane.id, cwd);
+                    }
+                }
+                let known_cwd = self.pane_cwds.get(&primary_pane.id).cloned();
+
+                if let Some(entry) = self.live_tab_meta.get_mut(&tab.tab_id) {
+                    if known_cwd.is_some() && entry.cwd != known_cwd {
+                        entry.cwd = known_cwd;
+                        changed = true;
+                    }
+                } else {
+                    let (command, args) = infer_command_and_args(
+                        primary_pane,
+                        tab,
+                        &self.profiles,
+                        self.default_profile_idx,
+                    );
+                    self.live_tab_meta.insert(
+                        tab.tab_id,
+                        LiveTabMeta {
+                            command,
+                            args,
+                            cwd: known_cwd,
+                        },
+                    );
+                    changed = true;
+                }
+            }
+        }
+
+        changed
+    }
+
+    fn handle_cwd_changed(&mut self, pane_id: PaneId, cwd: std::path::PathBuf) -> bool {
+        let PaneId::Terminal(term_id) = pane_id else {
+            return false;
+        };
+        let normalized = normalize_cwd_path(&cwd.to_string_lossy());
+        if normalized.is_empty() {
+            return false;
+        }
+        let prev = self.pane_cwds.insert(term_id, normalized.clone());
+        let mut changed = prev.as_deref() != Some(normalized.as_str());
+
+        if let Some(&tab_id) = self.pane_to_tab.get(&term_id) {
+            if let Some(meta) = self.live_tab_meta.get_mut(&tab_id) {
+                if meta.cwd.as_deref() != Some(normalized.as_str()) {
+                    meta.cwd = Some(normalized);
+                    changed = true;
+                }
+            } else if let Some(tab) = self.tabs.iter().find(|t| t.tab_id == tab_id).cloned() {
+                let mut meta = self.resolve_live_tab_meta(&tab);
+                meta.cwd = Some(normalized);
+                self.live_tab_meta.insert(tab_id, meta);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn detect_pane_cwd(&self, pane_id: u32) -> Option<String> {
+        if !self.permissions_granted {
+            return None;
+        }
+        host_get_pane_cwd(PaneId::Terminal(pane_id))
+    }
+
+    fn refresh_all_live_cwds(&mut self) -> bool {
+        if !self.permissions_granted {
+            return false;
+        }
+        let mut changed = false;
+        let pairs: Vec<(usize, u32)> = self
+            .tab_primary_pane
+            .iter()
+            .map(|(&tab_id, &pane_id)| (tab_id, pane_id))
+            .collect();
+        for (tab_id, pane_id) in pairs {
+            if let Some(cwd) = self.detect_pane_cwd(pane_id) {
+                let prev = self.pane_cwds.insert(pane_id, cwd.clone());
+                if prev.as_deref() != Some(cwd.as_str()) {
+                    changed = true;
+                }
+                if let Some(meta) = self.live_tab_meta.get_mut(&tab_id) {
+                    if meta.cwd.as_deref() != Some(cwd.as_str()) {
+                        meta.cwd = Some(cwd);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    fn arm_cwd_poll_timer_if_needed(&mut self) {
+        if !self.persist_disabled && self.permissions_granted && !self.cwd_timer_armed {
+            self.cwd_timer_armed = true;
+            host_set_timeout(CWD_POLL_INTERVAL_SECS);
+        }
     }
 
     fn close_tab(&self, tab: &TabInfo) {
@@ -645,7 +1795,7 @@ impl VerticalTabsPlugin {
             tab_position: tab.position,
             buffer: tab.name.clone(),
         });
-        let _ = set_selectable_slot(slot_id, true);
+        host_set_selectable_slot(slot_id, true);
         focus_plugin_pane(slot_id, false, false);
         true
     }
@@ -662,7 +1812,7 @@ impl VerticalTabsPlugin {
                     }
                 }
             }
-            let _ = set_selectable_slot(state.slot_id, false);
+            host_set_selectable_slot(state.slot_id, false);
         }
         move_focus(Direction::Right);
     }
@@ -674,7 +1824,7 @@ impl VerticalTabsPlugin {
         let rows = slot_snapshot.rows.max(1);
         let cols = slot_snapshot.cols.max(1);
         let is_slim = slot_snapshot.role == SlotRole::Slim;
-        let compact = is_slim || cols <= COMPACT_WIDTH_THRESHOLD;
+        let compact = is_slim;
         let plan = self.compute_layout(rows, cols, compact);
 
         match mouse {
@@ -705,9 +1855,6 @@ impl VerticalTabsPlugin {
                     self.finish_rename(false);
                     return RenderResponse::All;
                 }
-                if let Some(slot) = self.slots.get_mut(&slot_id) {
-                    slot.resize_goal = None;
-                }
 
                 let row = line as usize;
                 let Some(kind) = plan.rows.get(row).cloned() else {
@@ -727,23 +1874,15 @@ impl VerticalTabsPlugin {
                             && col >= ctrl.shrink_start
                             && col < ctrl.shrink_end
                         {
-                            let screen_cols = self.screen_cols();
-                            if !can_shrink_natively(cols, screen_cols) && self.has_slim_peer() {
-                                self.set_collapsed(true);
-                                RenderResponse::All
-                            } else {
-                                self.send_resize_step(slot_id, Resize::Decrease);
-                                RenderResponse::Slots(vec![slot_id])
-                            }
+                            self.shrink_all_main_slots(slot_id);
+                            RenderResponse::All
                         } else if !is_slim
                             && ctrl.grow_end > ctrl.grow_start
                             && col >= ctrl.grow_start
                             && col < ctrl.grow_end
                         {
-                            if cols < self.max_allowed_width() {
-                                self.send_resize_step(slot_id, Resize::Increase);
-                            }
-                            RenderResponse::Slots(vec![slot_id])
+                            self.grow_all_main_slots(slot_id);
+                            RenderResponse::All
                         } else {
                             RenderResponse::Nothing
                         }
@@ -782,7 +1921,7 @@ impl VerticalTabsPlugin {
                         self.dropdown_open = false;
                         let prev = self.scroll_offset;
                         self.scroll_offset = clamp_scroll_offset(
-                            self.tabs.len(),
+                            self.list_entry_count(),
                             plan.list_rows,
                             self.scroll_offset.saturating_add(1),
                         );
@@ -817,7 +1956,31 @@ impl VerticalTabsPlugin {
                         }
                         RenderResponse::All
                     }
-                    RowKind::Separator | RowKind::Hint | RowKind::Empty => {
+                    RowKind::DormantTabItem {
+                        dormant_idx,
+                        close_start_col,
+                        close_end_col,
+                    } => {
+                        let was_open = self.dropdown_open;
+                        self.dropdown_open = false;
+                        let changed = if close_end_col > close_start_col
+                            && col >= close_start_col
+                            && col < close_end_col
+                        {
+                            self.dismiss_dormant_tab(dormant_idx)
+                        } else {
+                            self.wake_dormant_tab(dormant_idx)
+                        };
+                        if changed || was_open {
+                            RenderResponse::All
+                        } else {
+                            RenderResponse::Nothing
+                        }
+                    }
+                    RowKind::DormantHeader { .. }
+                    | RowKind::Separator
+                    | RowKind::Hint
+                    | RowKind::Empty => {
                         if self.dropdown_open {
                             self.dropdown_open = false;
                             self.ensure_active_visible(rows, cols, compact);
@@ -882,7 +2045,7 @@ impl VerticalTabsPlugin {
                 if should_scroll {
                     let prev = self.scroll_offset;
                     self.scroll_offset = clamp_scroll_offset(
-                        self.tabs.len(),
+                        self.list_entry_count(),
                         plan.list_rows,
                         self.scroll_offset.saturating_add(1),
                     );
@@ -966,14 +2129,8 @@ impl VerticalTabsPlugin {
         }
 
         if key.is_key_without_modifier(BareKey::Esc) {
-            let mut changed = self.dropdown_open;
+            let changed = self.dropdown_open;
             self.dropdown_open = false;
-            for slot in self.slots.values_mut() {
-                if slot.resize_goal.is_some() {
-                    changed = true;
-                }
-                slot.resize_goal = None;
-            }
             if self.permissions_granted {
                 self.sync_all_slots_unselectable();
                 move_focus(Direction::Right);
@@ -985,6 +2142,19 @@ impl VerticalTabsPlugin {
         RenderResponse::Nothing
     }
 
+    fn handle_pasted_text(&mut self, text: String) -> RenderResponse {
+        let Some(ref mut state) = self.renaming else {
+            return RenderResponse::Nothing;
+        };
+        let cleaned = sanitize_rename_input(&text);
+        if cleaned.is_empty() {
+            return RenderResponse::Nothing;
+        }
+        state.buffer.push_str(&cleaned);
+        RenderResponse::All
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     fn render_frame_for_slot(
         &self,
         rows: usize,
@@ -992,16 +2162,33 @@ impl VerticalTabsPlugin {
         role: SlotRole,
         hover: Option<(usize, usize)>,
     ) -> String {
+        self.render_frame_and_cursor_for_slot(None, rows, cols, role, hover)
+            .0
+    }
+
+    fn render_frame_and_cursor_for_slot(
+        &self,
+        slot_id: Option<SlotId>,
+        rows: usize,
+        cols: usize,
+        role: SlotRole,
+        hover: Option<(usize, usize)>,
+    ) -> (String, Option<(usize, usize)>) {
         if rows == 0 || cols == 0 {
-            return String::new();
+            return (String::new(), None);
         }
 
-        let compact = role == SlotRole::Slim || cols <= COMPACT_WIDTH_THRESHOLD;
+        let compact = role == SlotRole::Slim;
         let plan = self.compute_layout(rows, cols, compact);
         let has_border = cols >= 2;
         let inner_cols = content_width(cols);
+        let track_rename_cursor = self
+            .renaming
+            .as_ref()
+            .is_some_and(|r| slot_id.is_none_or(|id| r.slot_id == id));
 
         let mut out = String::with_capacity(rows * (cols + 32));
+        let mut cursor_pos = None;
         for (row_idx, kind) in plan.rows.iter().enumerate() {
             let _ = write!(out, "\x1b[{};1H{}", row_idx + 1, RESET);
             match kind {
@@ -1045,11 +2232,34 @@ impl VerticalTabsPlugin {
                     close_start_col,
                     close_end_col,
                 } => {
-                    self.write_tab_row(
+                    if let Some(cursor_x) = self.write_tab_row(
                         &mut out,
                         row_idx,
                         inner_cols,
                         *tab_idx,
+                        *close_start_col,
+                        *close_end_col,
+                        compact,
+                        hover,
+                    ) {
+                        if track_rename_cursor {
+                            cursor_pos = Some((cursor_x, row_idx));
+                        }
+                    }
+                }
+                RowKind::DormantHeader { count } => {
+                    self.write_dormant_header_row(&mut out, inner_cols, *count, compact);
+                }
+                RowKind::DormantTabItem {
+                    dormant_idx,
+                    close_start_col,
+                    close_end_col,
+                } => {
+                    self.write_dormant_tab_row(
+                        &mut out,
+                        row_idx,
+                        inner_cols,
+                        *dormant_idx,
                         *close_start_col,
                         *close_end_col,
                         compact,
@@ -1074,7 +2284,8 @@ impl VerticalTabsPlugin {
                 }
             }
             if has_border {
-                let border_ch = if matches!(kind, RowKind::Separator) {
+                let border_ch = if matches!(kind, RowKind::Separator | RowKind::DormantHeader { .. })
+                {
                     '┤'
                 } else {
                     '│'
@@ -1083,7 +2294,7 @@ impl VerticalTabsPlugin {
             }
             out.push_str(RESET);
         }
-        out
+        (out, cursor_pos)
     }
 
     fn write_control_bar(
@@ -1123,22 +2334,26 @@ impl VerticalTabsPlugin {
         let shrink_label = "[-]";
         let grow_label = "[+]";
 
-        let left_pad = ctrl.toggle_start;
-        let _ = write!(out, "{}{}", BG_HEADER, " ".repeat(left_pad));
-        if hover_toggle {
-            let _ = write!(
-                out,
-                "{}{}{}{}",
-                BG_BTN_ACTIVE, BOLD, FG_BRIGHT, toggle_label
-            );
-        } else {
-            let _ = write!(out, "{}{}{}", BG_BTN, FG_ACCENT, toggle_label);
+        let mut cursor_col = 0usize;
+        if toggle_w > 0 {
+            let left_pad = ctrl.toggle_start;
+            let _ = write!(out, "{}{}", BG_HEADER, " ".repeat(left_pad));
+            let fit_toggle = truncate_to_width(toggle_label, toggle_w, "");
+            if hover_toggle {
+                let _ = write!(
+                    out,
+                    "{}{}{}{}",
+                    BG_BTN_ACTIVE, BOLD, FG_BRIGHT, fit_toggle
+                );
+            } else {
+                let _ = write!(out, "{}{}{}", BG_BTN, FG_ACCENT, fit_toggle);
+            }
+            cursor_col = ctrl.toggle_end;
         }
 
-        if ctrl.shrink_end > ctrl.shrink_start && ctrl.grow_end > ctrl.grow_start {
-            let mid_gap = ctrl.shrink_start.saturating_sub(ctrl.toggle_end);
+        if ctrl.shrink_end > ctrl.shrink_start {
+            let mid_gap = ctrl.shrink_start.saturating_sub(cursor_col);
             let _ = write!(out, "{}{}", BG_HEADER, " ".repeat(mid_gap));
-
             if hover_shrink {
                 let _ = write!(
                     out,
@@ -1148,22 +2363,24 @@ impl VerticalTabsPlugin {
             } else {
                 let _ = write!(out, "{}{}{}", BG_BTN, FG_TEXT, shrink_label);
             }
-
-            let between = ctrl.grow_start.saturating_sub(ctrl.shrink_end);
-            let _ = write!(out, "{}{}", BG_HEADER, " ".repeat(between));
-
-            if hover_grow {
-                let _ = write!(out, "{}{}{}{}", BG_BTN_ACTIVE, BOLD, FG_BRIGHT, grow_label);
-            } else {
-                let _ = write!(out, "{}{}{}", BG_BTN, FG_TEXT, grow_label);
-            }
-
-            let tail = inner_cols.saturating_sub(ctrl.grow_end);
-            let _ = write!(out, "{}{}", BG_HEADER, " ".repeat(tail));
-        } else {
-            let tail = inner_cols.saturating_sub(ctrl.toggle_end);
-            let _ = write!(out, "{}{}", BG_HEADER, " ".repeat(tail));
+            cursor_col = ctrl.shrink_end;
         }
+
+        if ctrl.grow_end > ctrl.grow_start {
+            let between = ctrl.grow_start.saturating_sub(cursor_col);
+            let _ = write!(out, "{}{}", BG_HEADER, " ".repeat(between));
+            let grow_w = ctrl.grow_end.saturating_sub(ctrl.grow_start);
+            let fit_grow = truncate_to_width(grow_label, grow_w, "");
+            if hover_grow {
+                let _ = write!(out, "{}{}{}{}", BG_BTN_ACTIVE, BOLD, FG_BRIGHT, fit_grow);
+            } else {
+                let _ = write!(out, "{}{}{}", BG_BTN, FG_TEXT, fit_grow);
+            }
+            cursor_col = ctrl.grow_end;
+        }
+
+        let tail = inner_cols.saturating_sub(cursor_col);
+        let _ = write!(out, "{}{}", BG_HEADER, " ".repeat(tail));
     }
 
     fn write_action_bar(
@@ -1322,10 +2539,10 @@ impl VerticalTabsPlugin {
         close_end_col: usize,
         compact: bool,
         hover: Option<(usize, usize)>,
-    ) {
+    ) -> Option<usize> {
         let Some(tab) = self.tabs.get(tab_idx) else {
             out.push_str(&" ".repeat(inner_cols));
-            return;
+            return None;
         };
 
         // Inline rename rendering
@@ -1336,9 +2553,11 @@ impl VerticalTabsPlugin {
                 let prefix = "> ";
                 let available = inner_cols.saturating_sub(display_width(prefix) + 1);
                 let visible_buf = tail_to_width(&rename.buffer, available);
+                let cursor_x = (display_width(prefix) + display_width(&visible_buf))
+                    .min(inner_cols.saturating_sub(1));
                 let line = pad_to_width(&format!("{prefix}{visible_buf}_"), inner_cols);
                 let _ = write!(out, "{}{}{}{}", BG_RENAME, BOLD, FG_BRIGHT, line);
-                return;
+                return Some(cursor_x);
             }
         }
 
@@ -1382,7 +2601,7 @@ impl VerticalTabsPlugin {
                 );
                 let _ = write!(out, "{}{}{}", bg, fg, body);
             }
-            return;
+            return None;
         }
 
         if tab.active {
@@ -1449,6 +2668,129 @@ impl VerticalTabsPlugin {
             }
             let _ = write!(out, "{}{}{}{}", bg, text_fg, name_str, " ".repeat(pad));
         }
+        None
+    }
+
+    fn write_dormant_header_row(
+        &self,
+        out: &mut String,
+        inner_cols: usize,
+        count: usize,
+        compact: bool,
+    ) {
+        if inner_cols < 4 {
+            let _ = write!(out, "{}{}", FG_BORDER, "─".repeat(inner_cols));
+            return;
+        }
+        if compact {
+            let label = " z ";
+            let label_w = display_width(label);
+            let rem = inner_cols.saturating_sub(label_w);
+            let left = rem / 2;
+            let right = rem - left;
+            let _ = write!(
+                out,
+                "{}{}{}{}{}{}{}{}",
+                FG_BORDER,
+                "─".repeat(left),
+                DIM,
+                FG_MUTED,
+                label,
+                RESET,
+                FG_BORDER,
+                "─".repeat(right)
+            );
+            return;
+        }
+        let raw_label = format!(" Saved ({count}) ");
+        let fit = truncate_to_width(&raw_label, inner_cols.saturating_sub(2), &self.ellipsis);
+        let fit_w = display_width(&fit);
+        let right = inner_cols.saturating_sub(1 + fit_w);
+        let _ = write!(
+            out,
+            "{}─{}{}{}{}{}{}",
+            FG_BORDER,
+            DIM,
+            FG_MUTED,
+            fit,
+            RESET,
+            FG_BORDER,
+            "─".repeat(right)
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_dormant_tab_row(
+        &self,
+        out: &mut String,
+        row_idx: usize,
+        inner_cols: usize,
+        dormant_idx: usize,
+        close_start_col: usize,
+        close_end_col: usize,
+        compact: bool,
+        hover: Option<(usize, usize)>,
+    ) {
+        let Some(saved) = self.dormant_tabs.get(dormant_idx) else {
+            out.push_str(&" ".repeat(inner_cols));
+            return;
+        };
+
+        let hovered_col = hover.filter(|(r, _)| *r == row_idx).map(|(_, c)| c);
+        let hovered_row = hovered_col.is_some();
+
+        if compact {
+            let label = format!("z{}", dormant_idx + 1);
+            let body = center_to_width(&truncate_to_width(&label, inner_cols, ""), inner_cols);
+            if hovered_row {
+                let _ = write!(out, "{}{}{}", BG_TAB_HOVER, FG_TEXT, body);
+            } else {
+                let _ = write!(out, "{}{}{}", DIM, FG_MUTED, body);
+            }
+            return;
+        }
+
+        let show_close = close_end_col > close_start_col;
+        let close_str = if show_close { "[x]" } else { "" };
+        let close_w = close_str.len();
+        let right_gap = usize::from(show_close);
+
+        let prefix = if inner_cols >= 6 { "  z " } else { "z " };
+        let prefix_w = display_width(prefix);
+        let name_budget = inner_cols.saturating_sub(prefix_w + close_w + right_gap);
+        let display_label = dormant_display_label(saved, &self.profiles);
+        let name_str = truncate_to_width(&display_label, name_budget, &self.ellipsis);
+        let padded_name = pad_to_width(&name_str, name_budget);
+
+        let bg = if hovered_row { BG_TAB_HOVER } else { "" };
+        if hovered_row {
+            let _ = write!(
+                out,
+                "{}{}{}{}{}",
+                bg, FG_ACCENT, prefix, FG_TEXT, padded_name
+            );
+        } else {
+            let _ = write!(out, "{}{}{}{}", DIM, FG_MUTED, prefix, padded_name);
+        }
+
+        if show_close {
+            let hover_close =
+                hovered_col.is_some_and(|c| c >= close_start_col && c < close_end_col);
+            if hover_close {
+                let _ = write!(
+                    out,
+                    "{}{}{}{}{}",
+                    RESET, BG_CLOSE_HOVER, BOLD, FG_BRIGHT, close_str
+                );
+            } else if hovered_row {
+                let _ = write!(out, "{}{}{}{}", RESET, BG_TAB_HOVER, FG_MUTED, close_str);
+            } else {
+                let _ = write!(out, "{}{}{}", DIM, FG_MUTED, close_str);
+            }
+            if right_gap > 0 {
+                let _ = write!(out, "{}{} ", RESET, bg);
+            }
+        }
     }
 }
 
@@ -1467,8 +2809,13 @@ impl ZellijSharedPlugin for VerticalTabsPlugin {
 
         subscribe(&[
             EventType::TabUpdate,
+            EventType::PaneUpdate,
+            EventType::CwdChanged,
+            EventType::Timer,
+            EventType::BeforeClose,
             EventType::Mouse,
             EventType::Key,
+            EventType::PastedText,
             EventType::PermissionRequestResult,
         ]);
     }
@@ -1485,6 +2832,13 @@ impl ZellijSharedPlugin for VerticalTabsPlugin {
             SlotRole::Main
         };
 
+        let base_percent = slot
+            .configuration
+            .get("base_percent")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&p| (MIN_SIDEBAR_PERCENT..=MAX_SIDEBAR_PERCENT).contains(&p))
+            .unwrap_or(BASE_SIDEBAR_PERCENT);
+
         if role == SlotRole::Main {
             let has_profile_cfg = slot
                 .configuration
@@ -1495,21 +2849,28 @@ impl ZellijSharedPlugin for VerticalTabsPlugin {
             }
         }
 
-        self.slots.insert(slot.id, SlotState::new(role));
+        self.slots
+            .insert(slot.id, SlotState::new_with_base(role, base_percent));
         self.sync_slot_collapsed(slot.id);
         if self.permissions_granted {
-            let _ = set_selectable_slot(slot.id, false);
+            host_set_selectable_slot(slot.id, false);
         }
     }
 
     fn slot_removed(&mut self, slot_id: SlotId) {
         self.slots.remove(&slot_id);
+        if self.pending_master_resize_slot == Some(slot_id) {
+            self.pending_master_resize_slot = None;
+        }
         if self.renaming.as_ref().is_some_and(|r| r.slot_id == slot_id) {
             self.renaming = None;
         }
     }
 
     fn pipe(&mut self, pipe_message: PipeMessage, _context: EventContext) -> RenderResponse {
+        if !self.permissions_granted {
+            return RenderResponse::Nothing;
+        }
         if let PipeSource::Cli(ref pipe_id) = pipe_message.source {
             unblock_cli_pipe_input(pipe_id);
         }
@@ -1536,7 +2897,7 @@ impl ZellijSharedPlugin for VerticalTabsPlugin {
                     if self.collapsed {
                         self.set_collapsed(false);
                     }
-                    self.send_resize_step(main_id, Resize::Increase);
+                    self.grow_all_main_slots(main_id);
                 }
                 RenderResponse::All
             }
@@ -1547,14 +2908,67 @@ impl ZellijSharedPlugin for VerticalTabsPlugin {
                     .find(|(_, s)| s.role == SlotRole::Main)
                     .map(|(id, _)| id)
                 {
-                    let cols = self.slots[&main_id].cols;
-                    if !can_shrink_natively(cols, self.screen_cols()) && self.has_slim_peer() {
-                        self.set_collapsed(true);
-                    } else {
-                        self.send_resize_step(main_id, Resize::Decrease);
-                    }
+                    self.shrink_all_main_slots(main_id);
                 }
                 RenderResponse::All
+            }
+            "vtabs_new_tab" => {
+                let default_idx = self.default_profile_idx;
+                self.open_profile_tab(default_idx);
+                RenderResponse::All
+            }
+            "vtabs_rename_active" => {
+                if let (Some(&main_id), Some(active_idx)) = (
+                    self.slots
+                        .iter()
+                        .find(|(_, s)| s.role == SlotRole::Main)
+                        .map(|(id, _)| id),
+                    self.active_tab_index(),
+                ) {
+                    if self.start_rename(main_id, active_idx) {
+                        return RenderResponse::All;
+                    }
+                }
+                RenderResponse::Nothing
+            }
+            "vtabs_save" => {
+                self.refresh_all_live_cwds();
+                eprintln!(
+                    "vertical-tabs: vtabs_save perms={} loaded={} tabs={} dormant={} layout={}",
+                    self.permissions_granted,
+                    self.state_loaded,
+                    self.tabs.len(),
+                    self.dormant_tabs.len(),
+                    self.state_layout_name
+                );
+                self.persist_state_force();
+                RenderResponse::Nothing
+            }
+            "vtabs_wake_first" => {
+                self.maybe_load_persisted_state(true);
+                eprintln!(
+                    "vertical-tabs: vtabs_wake_first tabs={} dormant={}",
+                    self.tabs.len(),
+                    self.dormant_tabs.len()
+                );
+                if self.wake_dormant_tab(0) {
+                    RenderResponse::All
+                } else {
+                    RenderResponse::Nothing
+                }
+            }
+            "vtabs_dismiss_first" => {
+                self.maybe_load_persisted_state(true);
+                eprintln!(
+                    "vertical-tabs: vtabs_dismiss_first tabs={} dormant={}",
+                    self.tabs.len(),
+                    self.dormant_tabs.len()
+                );
+                if self.dismiss_dormant_tab(0) {
+                    RenderResponse::All
+                } else {
+                    RenderResponse::Nothing
+                }
             }
             _ => RenderResponse::Nothing,
         }
@@ -1570,15 +2984,10 @@ impl ZellijSharedPlugin for VerticalTabsPlugin {
                     self.sync_all_slots_collapsed();
                     self.sync_all_slots_unselectable();
                     move_focus(Direction::Right);
-                    let main_slots: Vec<(SlotId, usize)> = self
-                        .slots
-                        .iter()
-                        .filter(|(_, s)| s.role == SlotRole::Main && s.cols > 0)
-                        .map(|(&id, s)| (id, s.cols))
-                        .collect();
-                    for (id, cols) in main_slots {
-                        self.maybe_fit_initial_width(id, cols);
-                    }
+                    self.apply_cached_pane_manifest();
+                    self.refresh_all_live_cwds();
+                    self.maybe_load_persisted_state(false);
+                    self.arm_cwd_poll_timer_if_needed();
                     RenderResponse::All
                 }
                 PermissionStatus::Denied => {
@@ -1588,12 +2997,15 @@ impl ZellijSharedPlugin for VerticalTabsPlugin {
             },
             Event::TabUpdate(mut tab_info) => {
                 tab_info.sort_by_key(|t| t.position);
+                let previous_tab_ids: BTreeSet<usize> =
+                    self.tabs.iter().map(|t| t.tab_id).collect();
                 let new_active_id = tab_info.iter().find(|t| t.active).map(|t| t.tab_id);
                 let active_changed = new_active_id != self.last_active_tab_id;
                 let count_changed = tab_info.len() != self.tabs.len();
 
                 self.tabs = tab_info;
                 self.last_active_tab_id = new_active_id;
+                self.reconcile_live_tabs(&previous_tab_ids);
 
                 if !self.permissions_granted {
                     self.permissions_granted = true;
@@ -1602,20 +3014,48 @@ impl ZellijSharedPlugin for VerticalTabsPlugin {
                     self.sync_all_slots_unselectable();
                 }
 
-                let main_slots: Vec<(SlotId, usize)> = self
-                    .slots
-                    .iter()
-                    .filter(|(_, s)| s.role == SlotRole::Main && s.cols > 0)
-                    .map(|(&id, s)| (id, s.cols))
-                    .collect();
-                for (id, cols) in main_slots {
-                    self.maybe_fit_initial_width(id, cols);
-                }
+                self.apply_cached_pane_manifest();
+                self.refresh_all_live_cwds();
+                self.maybe_load_persisted_state(false);
+                self.arm_cwd_poll_timer_if_needed();
+                self.persist_state_if_ready();
 
                 if active_changed || count_changed {
                     self.ensure_active_visible_for_any_slot();
                 }
                 RenderResponse::All
+            }
+            Event::PaneUpdate(manifest) => {
+                let meta_changed = self.handle_pane_update(manifest);
+                let loaded = self.maybe_load_persisted_state(false);
+                if meta_changed || loaded {
+                    self.persist_state_if_ready();
+                }
+                if loaded {
+                    self.ensure_active_visible_for_any_slot();
+                    RenderResponse::All
+                } else {
+                    RenderResponse::Nothing
+                }
+            }
+            Event::CwdChanged(pane_id, cwd, _) => {
+                if self.handle_cwd_changed(pane_id, cwd) {
+                    self.persist_state_if_ready();
+                }
+                RenderResponse::Nothing
+            }
+            Event::Timer(_) => {
+                self.cwd_timer_armed = false;
+                if self.refresh_all_live_cwds() {
+                    self.persist_state_if_ready();
+                }
+                self.arm_cwd_poll_timer_if_needed();
+                RenderResponse::Nothing
+            }
+            Event::BeforeClose => {
+                self.refresh_all_live_cwds();
+                self.persist_state_if_ready();
+                RenderResponse::Nothing
             }
             Event::Mouse(mouse) => {
                 let Some(slot_id) = context.slot_id else {
@@ -1624,13 +3064,17 @@ impl ZellijSharedPlugin for VerticalTabsPlugin {
                 self.handle_mouse(slot_id, mouse)
             }
             Event::Key(key) => self.handle_key(key),
+            Event::PastedText(text) => self.handle_pasted_text(text),
             _ => RenderResponse::Nothing,
         }
     }
 
     fn render(&mut self, rows: usize, cols: usize, slot_id: SlotId, _client_id: ClientId) {
         self.ensure_initialized();
-        let (role, hover, dims_changed) = {
+        let screen_cols = self.screen_cols();
+        let min_step_sample = (estimate_resize_step(screen_cols) / 2).max(2);
+        let is_master_pending = self.pending_master_resize_slot == Some(slot_id);
+        let (role, hover, dims_changed, prev_cols) = {
             let slot = self
                 .slots
                 .entry(slot_id)
@@ -1640,31 +3084,168 @@ impl ZellijSharedPlugin for VerticalTabsPlugin {
             slot.rows = rows;
             slot.cols = cols;
 
-            if prev_cols > 0 && cols > 0 && cols != prev_cols {
+            if prev_cols > 0 && cols > 0 && cols != prev_cols && is_master_pending {
                 let delta = cols.abs_diff(prev_cols);
-                if delta >= 2 {
+                if delta >= min_step_sample {
                     slot.observed_step_cols = Some(delta);
                 }
             }
-            (slot.role, slot.hover, dims_changed)
+            (slot.role, slot.hover, dims_changed, prev_cols)
         };
 
         if role == SlotRole::Main {
+            if self.pending_master_resize_slot == Some(slot_id) && cols > 0 && cols != prev_cols {
+                self.pending_master_resize_slot = None;
+                self.record_shared_main_width(cols);
+            }
             self.maybe_fit_initial_width(slot_id, cols);
-            self.advance_resize_goal_on_render(slot_id, cols);
+            self.maybe_sync_slot_to_shared_width(slot_id, cols);
         }
 
-        let compact = role == SlotRole::Slim || cols <= COMPACT_WIDTH_THRESHOLD;
+        let compact = role == SlotRole::Slim;
         if dims_changed {
             self.ensure_active_visible(rows, cols, compact);
         } else {
             let plan = self.compute_layout(rows, cols, compact);
             self.scroll_offset =
-                clamp_scroll_offset(self.tabs.len(), plan.list_rows, self.scroll_offset);
+                clamp_scroll_offset(self.list_entry_count(), plan.list_rows, self.scroll_offset);
         }
 
-        let frame = self.render_frame_for_slot(rows, cols, role, hover);
+        let (frame, cursor_pos) =
+            self.render_frame_and_cursor_for_slot(Some(slot_id), rows, cols, role, hover);
+
+        // IMPORTANT: All host plugin commands (such as `show_cursor`) use WASI stdout,
+        // so they MUST run BEFORE `print!("{frame}")`! Calling `show_cursor` after
+        // `print!("{frame}")` causes Zellij to consume the rendered ANSI frame as
+        // command bytes, turning the entire sidebar pane black.
+        let wants_cursor = self
+            .renaming
+            .as_ref()
+            .is_some_and(|rename| rename.slot_id == slot_id);
+        let was_cursor_visible = self
+            .slots
+            .get(&slot_id)
+            .is_some_and(|s| s.cursor_visible);
+        if wants_cursor {
+            host_show_cursor(cursor_pos);
+            if let Some(slot) = self.slots.get_mut(&slot_id) {
+                slot.cursor_visible = cursor_pos.is_some();
+            }
+        } else if was_cursor_visible {
+            host_show_cursor(None);
+            if let Some(slot) = self.slots.get_mut(&slot_id) {
+                slot.cursor_visible = false;
+            }
+        }
+
         print!("{frame}");
+    }
+}
+
+fn host_show_cursor(cursor_pos: Option<(usize, usize)>) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        show_cursor(cursor_pos);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = cursor_pos;
+    }
+}
+
+fn host_set_timeout(secs: f64) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        set_timeout(secs);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = secs;
+    }
+}
+
+fn host_get_pane_info(pane_id: PaneId) -> Option<PaneInfo> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        get_pane_info(pane_id)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = pane_id;
+        None
+    }
+}
+
+fn host_set_selectable_slot(slot_id: SlotId, selectable: bool) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = set_selectable_slot(slot_id, selectable);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (slot_id, selectable);
+    }
+}
+
+fn host_set_collapsed_slot(slot_id: SlotId, collapsed: bool) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = set_collapsed_slot(slot_id, collapsed);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (slot_id, collapsed);
+    }
+}
+
+fn host_save_layout(layout_name: &str, layout_kdl: &str, overwrite: bool) -> Result<(), String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        save_layout(layout_name, layout_kdl, overwrite)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (layout_name, layout_kdl, overwrite);
+        Ok(())
+    }
+}
+
+fn host_dump_layout(layout_name: &str) -> Result<String, String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        dump_layout(layout_name)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = layout_name;
+        Err("not running in wasm".to_string())
+    }
+}
+
+fn host_get_pane_cwd(pane_id: PaneId) -> Option<String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        get_pane_cwd(pane_id)
+            .ok()
+            .map(|p| normalize_cwd_path(&p.to_string_lossy()))
+            .filter(|s| !s.is_empty())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = pane_id;
+        None
+    }
+}
+
+fn host_new_tabs_with_layout(layout_kdl: &str) -> Vec<usize> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        new_tabs_with_layout(layout_kdl)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = layout_kdl;
+        Vec::new()
     }
 }
 
@@ -1845,15 +3426,41 @@ fn format_plugin_block(
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn build_new_tab_layout(
     profile: &Profile,
     plugin_location: &str,
     sidebar_percent: usize,
     plugin_config: &BTreeMap<String, String>,
 ) -> String {
+    build_tab_layout_with_cwd(
+        &profile.name,
+        &profile.command,
+        &profile.args,
+        None,
+        plugin_location,
+        sidebar_percent,
+        plugin_config,
+    )
+}
+
+fn build_tab_layout_with_cwd(
+    tab_name: &str,
+    command: &str,
+    args: &[String],
+    cwd: Option<&str>,
+    plugin_location: &str,
+    sidebar_percent: usize,
+    plugin_config: &BTreeMap<String, String>,
+) -> String {
     let pct = sidebar_percent.clamp(MIN_SIDEBAR_PERCENT, MAX_SIDEBAR_PERCENT);
-    let escaped_tab_name = escape_kdl_string(&profile.name);
-    let escaped_command = escape_kdl_string(&profile.command);
+    let escaped_tab_name = escape_kdl_string(tab_name);
+    let escaped_command = escape_kdl_string(command);
+    let cwd_attr = cwd
+        .map(normalize_cwd_path)
+        .filter(|c| !c.is_empty())
+        .map(|c| format!(" cwd=\"{}\"", escape_kdl_string(&c)))
+        .unwrap_or_default();
 
     let mut slim_cfg = BTreeMap::new();
     slim_cfg.insert("role".to_string(), "slim".to_string());
@@ -1863,16 +3470,18 @@ fn build_new_tab_layout(
     main_cfg.insert("role".to_string(), "main".to_string());
     let main_block = format_plugin_block(plugin_location, &main_cfg, "                ");
 
-    let terminal_pane = if profile.args.is_empty() {
-        format!("            pane command=\"{escaped_command}\" close_on_exit=true focus=true")
+    let effective_args = effective_launch_args(command, args);
+    let terminal_pane = if effective_args.is_empty() {
+        format!(
+            "            pane command=\"{escaped_command}\"{cwd_attr} close_on_exit=true focus=true"
+        )
     } else {
-        let escaped_args: Vec<String> = profile
-            .args
+        let escaped_args: Vec<String> = effective_args
             .iter()
             .map(|a| format!("\"{}\"", escape_kdl_string(a)))
             .collect();
         format!(
-            "            pane command=\"{escaped_command}\" close_on_exit=true focus=true {{\n                args {}\n            }}",
+            "            pane command=\"{escaped_command}\"{cwd_attr} close_on_exit=true focus=true {{\n                args {}\n            }}",
             escaped_args.join(" ")
         )
     };
@@ -1880,6 +3489,432 @@ fn build_new_tab_layout(
     format!(
         "layout {{\n    tab name=\"{escaped_tab_name}\" focus=true {{\n        pane split_direction=\"vertical\" {{\n            pane size={SLIM_SIDEBAR_WIDTH} borderless=true {{\n{slim_block}\n            }}\n            pane size=\"{pct}%\" borderless=true {{\n{main_block}\n            }}\n{terminal_pane}\n        }}\n    }}\n}}\n"
     )
+}
+
+// ---------------------------------------------------------------------------
+// Persisted Tab State Serialization / Parsing & Metadata Helpers
+// ---------------------------------------------------------------------------
+
+fn sanitize_layout_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+    if trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+fn normalize_cwd_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let stripped = if let Some(unc_rest) = trimmed
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| trimmed.strip_prefix("//?/UNC/"))
+    {
+        format!("//{}", unc_rest.replace('\\', "/"))
+    } else if let Some(rest) = trimmed
+        .strip_prefix(r"\\?\")
+        .or_else(|| trimmed.strip_prefix("//?/"))
+    {
+        rest.replace('\\', "/")
+    } else {
+        trimmed.replace('\\', "/")
+    };
+
+    // Strip trailing slashes except drive root like "C:/" or "/"
+    let mut out = stripped;
+    while out.len() > 1 && out.ends_with('/') {
+        let bytes = out.as_bytes();
+        if bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            break;
+        }
+        out.pop();
+    }
+    out
+}
+
+fn is_powershell_command(command: &str) -> bool {
+    matches!(command_basename_key(command).as_str(), "powershell" | "pwsh")
+}
+
+/// Injects a lightweight prompt wrapper for default PowerShell launches so `cd` (`Set-Location`)
+/// updates the Win32 process CWD (`[Environment]::CurrentDirectory`), allowing Zellij's native
+/// `get_pane_cwd` to track directory changes accurately without needing any extra permissions.
+fn effective_launch_args(command: &str, args: &[String]) -> Vec<String> {
+    if args.is_empty() && is_powershell_command(command) {
+        vec![
+            "-NoExit".to_string(),
+            "-Command".to_string(),
+            POWERSHELL_CWD_SYNC_SCRIPT.to_string(),
+        ]
+    } else {
+        args.to_vec()
+    }
+}
+
+fn strip_internal_cwd_hook_args(args: &[String]) -> Vec<String> {
+    if args.iter().any(|a| a.contains(POWERSHELL_CWD_SYNC_MARKER)) {
+        Vec::new()
+    } else {
+        args.to_vec()
+    }
+}
+
+fn command_basename_key(cmd: &str) -> String {
+    let normalized = cmd.trim().replace('\\', "/");
+    let base = normalized
+        .rsplit('/')
+        .next()
+        .unwrap_or(&normalized)
+        .to_ascii_lowercase();
+    base.strip_suffix(".exe").unwrap_or(&base).to_string()
+}
+
+fn commands_equivalent(a: &str, b: &str) -> bool {
+    let ka = command_basename_key(a);
+    let kb = command_basename_key(b);
+    !ka.is_empty() && ka == kb
+}
+
+fn cwds_equivalent(a: &str, b: &str) -> bool {
+    let na = normalize_cwd_path(a);
+    let nb = normalize_cwd_path(b);
+    !na.is_empty() && na.eq_ignore_ascii_case(&nb)
+}
+
+fn saved_tab_matches_live(saved: &SavedTab, live: &SavedTab) -> bool {
+    if saved.name != live.name {
+        return false;
+    }
+    if !commands_equivalent(&saved.command, &live.command) {
+        return false;
+    }
+    match (&saved.cwd, &live.cwd) {
+        (Some(sc), Some(lc)) => cwds_equivalent(sc, lc),
+        (None, _) => true,
+        (Some(_), None) => false,
+    }
+}
+
+fn split_command_line(input: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut quote_char = '"';
+
+    for ch in input.trim().chars() {
+        if in_quotes {
+            if ch == quote_char {
+                in_quotes = false;
+            } else {
+                current.push(ch);
+            }
+        } else if ch == '"' || ch == '\'' {
+            in_quotes = true;
+            quote_char = ch;
+        } else if ch.is_whitespace() {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(ch);
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn infer_command_and_args(
+    pane: &PaneInfo,
+    tab: &TabInfo,
+    profiles: &[Profile],
+    default_profile_idx: usize,
+) -> (String, Vec<String>) {
+    if let Some(ref raw_cmd) = pane.terminal_command {
+        let tokens = split_command_line(raw_cmd);
+        if let Some((first, rest)) = tokens.split_first() {
+            if !first.is_empty() {
+                let clean_args = if raw_cmd.contains(POWERSHELL_CWD_SYNC_MARKER) {
+                    Vec::new()
+                } else {
+                    strip_internal_cwd_hook_args(rest)
+                };
+                return (first.clone(), clean_args);
+            }
+        }
+    }
+
+    if let Some(profile) = profiles
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case(tab.name.trim()))
+    {
+        return (profile.command.clone(), profile.args.clone());
+    }
+
+    let title_lower = pane.title.to_ascii_lowercase();
+    if title_lower.contains("wsl") || title_lower.contains("ubuntu") {
+        if let Some(profile) = profiles
+            .iter()
+            .find(|p| command_basename_key(&p.command) == "wsl")
+        {
+            return (profile.command.clone(), profile.args.clone());
+        }
+    } else if title_lower.contains("cmd.exe") || title_lower.contains("command prompt") {
+        if let Some(profile) = profiles
+            .iter()
+            .find(|p| command_basename_key(&p.command) == "cmd")
+        {
+            return (profile.command.clone(), profile.args.clone());
+        }
+    }
+
+    profiles
+        .get(default_profile_idx)
+        .or_else(|| profiles.first())
+        .map(|p| (p.command.clone(), p.args.clone()))
+        .unwrap_or_else(|| ("powershell.exe".to_string(), Vec::new()))
+}
+
+fn serialize_persisted_state_kdl(state: &PersistedState) -> String {
+    let mut out = String::new();
+    out.push_str("// vertical-tabs-state v1\n");
+    if let Some(cols) = state.width_cols {
+        let _ = writeln!(out, "// width_cols={cols}");
+    }
+    if let Some(pct) = state.width_percent {
+        let _ = writeln!(out, "// width_percent={pct}");
+    }
+    if let Some(collapsed) = state.collapsed {
+        let _ = writeln!(out, "// collapsed={collapsed}");
+    }
+    out.push_str("layout {\n");
+    for tab in state.tabs.iter().take(MAX_SAVED_TABS) {
+        let tab_name = if tab.name.trim().is_empty() {
+            "Tab"
+        } else {
+            tab.name.as_str()
+        };
+        let cmd = if tab.command.trim().is_empty() {
+            "powershell.exe"
+        } else {
+            tab.command.as_str()
+        };
+        let escaped_name = escape_kdl_string(tab_name);
+        let escaped_cmd = escape_kdl_string(cmd);
+        let cwd_attr = tab
+            .cwd
+            .as_deref()
+            .map(normalize_cwd_path)
+            .filter(|c| !c.is_empty())
+            .map(|c| format!(" cwd=\"{}\"", escape_kdl_string(&c)))
+            .unwrap_or_default();
+
+        let _ = writeln!(out, "    tab name=\"{escaped_name}\" {{");
+        let clean_args = strip_internal_cwd_hook_args(&tab.args);
+        if clean_args.is_empty() {
+            let _ = writeln!(out, "        pane command=\"{escaped_cmd}\"{cwd_attr}");
+        } else {
+            let escaped_args: Vec<String> = clean_args
+                .iter()
+                .map(|a| format!("\"{}\"", escape_kdl_string(a)))
+                .collect();
+            let _ = writeln!(out, "        pane command=\"{escaped_cmd}\"{cwd_attr} {{");
+            let _ = writeln!(out, "            args {}", escaped_args.join(" "));
+            let _ = writeln!(out, "        }}");
+        }
+        let _ = writeln!(out, "    }}");
+    }
+    out.push_str("}\n");
+    out
+}
+
+fn parse_kdl_quoted_string_at(bytes: &[u8], start: usize) -> Option<(String, usize)> {
+    if start >= bytes.len() || bytes[start] != b'"' {
+        return None;
+    }
+    let mut i = start + 1;
+    let mut raw = Vec::new();
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if i + 1 < bytes.len() => {
+                raw.push(bytes[i]);
+                raw.push(bytes[i + 1]);
+                i += 2;
+            }
+            b'"' => {
+                let s = String::from_utf8(raw).ok()?;
+                return Some((unescape_kdl_string(&s), i + 1));
+            }
+            b => {
+                raw.push(b);
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+fn unescape_kdl_string(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn extract_kdl_attr(line: &str, attr_name: &str) -> Option<String> {
+    let bytes = line.as_bytes();
+    let needle = format!("{attr_name}=\"");
+    let needle_bytes = needle.as_bytes();
+    let mut i = 0;
+    let mut in_quotes = false;
+
+    while i < bytes.len() {
+        if in_quotes {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_quotes = false;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_quotes = true;
+            i += 1;
+            continue;
+        }
+        if bytes[i..].starts_with(needle_bytes) {
+            let boundary_ok =
+                i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b'{';
+            if boundary_ok {
+                let quote_start = i + attr_name.len() + 1;
+                if let Some((val, _)) = parse_kdl_quoted_string_at(bytes, quote_start) {
+                    return Some(val);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_kdl_quoted_strings(line: &str) -> Vec<String> {
+    let bytes = line.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            if let Some((val, next_i)) = parse_kdl_quoted_string_at(bytes, i) {
+                out.push(val);
+                i = next_i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn parse_persisted_state_kdl(kdl: &str) -> PersistedState {
+    let mut state = PersistedState::default();
+    let mut current_tab: Option<SavedTab> = None;
+
+    for raw_line in kdl.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(comment) = line.strip_prefix("//") {
+            let meta = comment.trim();
+            if let Some(v) = meta.strip_prefix("width_cols=") {
+                if let Ok(n) = v.trim().parse::<usize>() {
+                    state.width_cols = Some(n);
+                }
+            } else if let Some(v) = meta.strip_prefix("width_percent=") {
+                if let Ok(n) = v.trim().parse::<usize>() {
+                    state.width_percent = Some(n);
+                }
+            } else if let Some(v) = meta.strip_prefix("collapsed=") {
+                match v.trim() {
+                    "true" => state.collapsed = Some(true),
+                    "false" => state.collapsed = Some(false),
+                    _ => {}
+                }
+            }
+            continue;
+        }
+
+        if line.starts_with("tab ") || line == "tab {" || line.starts_with("tab\t") {
+            if let Some(prev) = current_tab.take() {
+                state.tabs.push(prev);
+            }
+            let name = extract_kdl_attr(line, "name").unwrap_or_else(|| "Tab".to_string());
+            current_tab = Some(SavedTab {
+                name,
+                command: String::new(),
+                args: Vec::new(),
+                cwd: None,
+            });
+            continue;
+        }
+
+        if let Some(ref mut tab) = current_tab {
+            if line.starts_with("pane ") || line == "pane" || line.starts_with("pane{") {
+                if let Some(cmd) = extract_kdl_attr(line, "command") {
+                    tab.command = cmd;
+                }
+                if let Some(cwd) = extract_kdl_attr(line, "cwd") {
+                    let norm = normalize_cwd_path(&cwd);
+                    if !norm.is_empty() {
+                        tab.cwd = Some(norm);
+                    }
+                }
+            } else if let Some(rest) = line
+                .strip_prefix("args ")
+                .or_else(|| line.strip_prefix("args\t"))
+            {
+                tab.args.extend(extract_kdl_quoted_strings(rest));
+            }
+        }
+    }
+
+    if let Some(last) = current_tab.take() {
+        state.tabs.push(last);
+    }
+
+    if state.tabs.len() > MAX_SAVED_TABS {
+        state.tabs.truncate(MAX_SAVED_TABS);
+    }
+    state
 }
 
 // ---------------------------------------------------------------------------
@@ -1891,12 +3926,82 @@ fn estimate_resize_step(screen_cols: usize) -> usize {
     ((effective as f64) * 0.05).round().max(2.0) as usize
 }
 
+fn max_grid_steps() -> usize {
+    (MAX_SIDEBAR_PERCENT.saturating_sub(BASE_SIDEBAR_PERCENT)) / RESIZE_STEP_PERCENT
+}
+
+fn steps_to_percent(steps: usize) -> usize {
+    (BASE_SIDEBAR_PERCENT + steps.saturating_mul(RESIZE_STEP_PERCENT))
+        .clamp(BASE_SIDEBAR_PERCENT, MAX_SIDEBAR_PERCENT)
+}
+
+fn snap_percent_to_steps(percent: usize) -> usize {
+    if percent <= BASE_SIDEBAR_PERCENT {
+        return 0;
+    }
+    ((percent - BASE_SIDEBAR_PERCENT + RESIZE_STEP_PERCENT / 2) / RESIZE_STEP_PERCENT)
+        .min(max_grid_steps())
+}
+
+fn min_usable_steps_for_screen(screen_cols: usize) -> usize {
+    if screen_cols == 0 {
+        return 0;
+    }
+    let max_k = max_grid_steps();
+    for k in 0..=max_k {
+        if percent_to_cols(steps_to_percent(k), screen_cols) >= MIN_EXPANDED_COLS {
+            return k;
+        }
+    }
+    max_k
+}
+
+fn max_steps_for_screen(screen_cols: usize) -> usize {
+    let max_k = max_grid_steps();
+    if screen_cols == 0 {
+        return max_k;
+    }
+    let min_k = min_usable_steps_for_screen(screen_cols);
+    let max_cols = ((screen_cols / 2).max(DEFAULT_SIDEBAR_WIDTH)).min(MAX_SIDEBAR_COLS);
+    let mut best = min_k;
+    for k in min_k..=max_k {
+        if percent_to_cols(steps_to_percent(k), screen_cols) <= max_cols {
+            best = k;
+        } else {
+            break;
+        }
+    }
+    best
+}
+
+fn dormant_display_label(saved: &SavedTab, profiles: &[Profile]) -> String {
+    let is_default_profile_name = profiles
+        .iter()
+        .any(|p| p.name.eq_ignore_ascii_case(saved.name.trim()));
+    if is_default_profile_name {
+        if let Some(ref cwd) = saved.cwd {
+            let trimmed = cwd.trim_end_matches('/');
+            if let Some(leaf) = trimmed.rsplit('/').next().filter(|s| !s.is_empty()) {
+                return format!("{} ({leaf})", saved.name);
+            }
+        }
+    }
+    saved.name.clone()
+}
+
 fn width_to_percent(width_cols: usize, screen_cols: usize) -> usize {
     if screen_cols == 0 {
-        return 8;
+        return BASE_SIDEBAR_PERCENT;
     }
     let rounded = (width_cols.saturating_mul(100) + screen_cols / 2) / screen_cols;
     rounded.clamp(MIN_SIDEBAR_PERCENT, MAX_SIDEBAR_PERCENT)
+}
+
+fn percent_to_cols(percent: usize, screen_cols: usize) -> usize {
+    if screen_cols == 0 {
+        return DEFAULT_SIDEBAR_WIDTH;
+    }
+    ((screen_cols.saturating_mul(percent) + 50) / 100).max(MIN_SIDEBAR_COLS)
 }
 
 /// Zellij rejects native `Resize::Decrease` (-5%) when the resulting pane would drop below 5%
@@ -1909,6 +4014,7 @@ fn can_shrink_natively(cols: usize, screen_cols: usize) -> bool {
     pct >= MIN_NATIVE_SHRINK_PERCENT && cols > MIN_SIDEBAR_COLS + 4
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn should_take_step_toward(current: usize, target: usize, step: usize) -> Option<Resize> {
     let step = step.max(1);
     if current > target {
@@ -1933,8 +4039,8 @@ fn content_width(cols: usize) -> usize {
     }
 }
 
-fn control_bar_layout(inner_cols: usize, compact: bool) -> ControlBarLayout {
-    if compact {
+fn control_bar_layout(inner_cols: usize, is_slim: bool) -> ControlBarLayout {
+    if is_slim {
         // Slim 7-col bar (inner_cols=6): centered "[>|]" (4 chars) at cols 1..5
         let btn_w = if inner_cols >= 4 {
             4
@@ -1980,15 +4086,37 @@ fn control_bar_layout(inner_cols: usize, compact: bool) -> ControlBarLayout {
             grow_start,
             grow_end,
         }
-    } else {
-        let btn_w = 3usize.min(inner_cols);
+    } else if inner_cols >= 10 {
+        // "[<] [-][+]" (all 3 buttons stay visible)
         ControlBarLayout {
             toggle_start: 0,
-            toggle_end: btn_w,
+            toggle_end: 3,
+            shrink_start: 4,
+            shrink_end: 7,
+            grow_start: 7,
+            grow_end: 10,
+        }
+    } else if inner_cols >= 6 {
+        // "[<][+]" — keep collapse AND grow so user can never get stuck
+        let grow_end = inner_cols;
+        let grow_start = grow_end - 3;
+        ControlBarLayout {
+            toggle_start: 0,
+            toggle_end: 3,
+            shrink_start: 0,
+            shrink_end: 0,
+            grow_start,
+            grow_end,
+        }
+    } else {
+        // Ultra-narrow safety net: always keep [+] to allow widening back out
+        ControlBarLayout {
+            toggle_start: 0,
+            toggle_end: 0,
             shrink_start: 0,
             shrink_end: 0,
             grow_start: 0,
-            grow_end: 0,
+            grow_end: 3usize.min(inner_cols),
         }
     }
 }
@@ -2139,6 +4267,10 @@ fn sanitize_single_line(text: &str) -> String {
     text.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect()
+}
+
+fn sanitize_rename_input(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).collect()
 }
 
 fn display_width(text: &str) -> usize {
@@ -2492,5 +4624,485 @@ mod tests {
         let layout = Layout::from_kdl(kdl, None, None, None).expect("vertical-tabs.kdl must parse");
         assert!(layout.template.is_some(), "default_tab_template must exist");
         assert_eq!(layout.tabs.len(), 1);
+    }
+
+    #[test]
+    fn unicode_key_events_survive_protobuf_roundtrip_without_u8_truncation() {
+        for ch in ['a', 'Z', 'あ', 'い', 'う', '漢', '字', 'ン', 'ー', '！', '🚀'] {
+            let original = Event::Key(KeyWithModifier::new(BareKey::Char(ch)));
+            let pb: ProtobufEvent = original.clone().try_into().expect("encode Key event");
+            let encoded = pb.encode_to_vec();
+            let decoded =
+                decode_event_preserving_unicode(&encoded).expect("decode Key preserving Unicode");
+            assert_eq!(decoded, original, "failed roundtrip for {ch:?}");
+        }
+
+        // Named keys and modifiers must also roundtrip identically
+        let named_cases = [
+            KeyWithModifier::new(BareKey::Enter),
+            KeyWithModifier::new(BareKey::Esc),
+            KeyWithModifier::new(BareKey::Backspace),
+            KeyWithModifier::new(BareKey::Char('c')).with_ctrl_modifier(),
+            KeyWithModifier::new(BareKey::Char('a')).with_shift_modifier(),
+        ];
+        for key in named_cases {
+            let original = Event::Key(key);
+            let pb: ProtobufEvent = original.clone().try_into().expect("encode Key event");
+            let decoded = decode_event_preserving_unicode(&pb.encode_to_vec()).unwrap();
+            assert_eq!(decoded, original);
+        }
+    }
+
+    #[test]
+    fn rename_accepts_japanese_keys_pasted_text_backspace_and_tracks_cursor() {
+        let mut plugin = VerticalTabsPlugin::default();
+        plugin.ensure_initialized();
+        plugin.slots.insert(10, SlotState::new(SlotRole::Main));
+        plugin.slots.insert(20, SlotState::new(SlotRole::Main));
+        plugin.tabs = vec![make_tab(0, 100, "PowerShell", true)];
+
+        // Start renaming tab 0 on slot 10 and clear existing buffer with Ctrl+U
+        assert!(plugin.start_rename(10, 0));
+        assert_eq!(
+            plugin.handle_key(KeyWithModifier::new(BareKey::Char('u')).with_ctrl_modifier()),
+            RenderResponse::All
+        );
+
+        // Input Japanese characters via Key events
+        for ch in ['開', '発'] {
+            assert_eq!(
+                plugin.handle_key(KeyWithModifier::new(BareKey::Char(ch))),
+                RenderResponse::All
+            );
+        }
+
+        // Input Japanese string via PastedText (IME commit / clipboard paste with CRLF)
+        assert_eq!(
+            plugin.handle_pasted_text("環境\r\nテスト\n".to_string()),
+            RenderResponse::All
+        );
+        assert_eq!(plugin.renaming.as_ref().unwrap().buffer, "開発環境テスト");
+
+        // Remove 3 full-width chars via Backspace
+        for _ in 0..3 {
+            assert_eq!(
+                plugin.handle_key(KeyWithModifier::new(BareKey::Backspace)),
+                RenderResponse::All
+            );
+        }
+        assert_eq!(plugin.renaming.as_ref().unwrap().buffer, "開発環境");
+
+        // Cursor position on rename slot 10: Row 4 (Tab 0), Col = "> "(2) + "開発環境"(8) = 10
+        let (_frame, cursor_slot10) =
+            plugin.render_frame_and_cursor_for_slot(Some(10), 12, 24, SlotRole::Main, None);
+        assert_eq!(cursor_slot10, Some((10, 4)));
+
+        // Other slot 20 must not claim cursor
+        let (_frame2, cursor_slot20) =
+            plugin.render_frame_and_cursor_for_slot(Some(20), 12, 24, SlotRole::Main, None);
+        assert_eq!(cursor_slot20, None);
+
+        // PastedText outside rename mode is ignored
+        plugin.finish_rename(false);
+        assert!(plugin.renaming.is_none());
+        assert_eq!(
+            plugin.handle_pasted_text("無視される".to_string()),
+            RenderResponse::Nothing
+        );
+    }
+
+    #[test]
+    fn shared_width_syncs_across_tabs_and_persists_across_new_tab_config() {
+        let mut plugin = VerticalTabsPlugin::default();
+        plugin.ensure_initialized();
+        plugin.permissions_granted = true;
+        plugin.tabs = vec![
+            make_tab(0, 1, "Tab1", true),
+            make_tab(1, 2, "Tab2", false),
+        ];
+
+        let mut slim1 = SlotState::new(SlotRole::Slim);
+        slim1.cols = SLIM_SIDEBAR_WIDTH;
+        let mut main1 = SlotState::new(SlotRole::Main);
+        main1.cols = 25;
+        let mut main2 = SlotState::new(SlotRole::Main);
+        main2.cols = 25;
+        plugin.slots.insert(1, slim1);
+        plugin.slots.insert(10, main1);
+        plugin.slots.insert(20, main2);
+
+        // Grow from Tab1's main slot (10) -> Tab2's main slot (20) syncs immediately
+        plugin.grow_all_main_slots(10);
+        assert_eq!(plugin.width_sync_epoch, 1);
+        assert_eq!(plugin.shared_main_cols, Some(41));
+        assert_eq!(plugin.sidebar_width, 41);
+        assert_eq!(plugin.slots[&10].synced_width_epoch, 1);
+        assert_eq!(plugin.slots[&20].synced_width_epoch, 1);
+        assert_eq!(plugin.slots[&20].cols, 41);
+
+        // New tab template config with sidebar_width="24" must NOT overwrite user's shared width
+        let mut new_tab_cfg = BTreeMap::new();
+        new_tab_cfg.insert("sidebar_width".into(), "24".into());
+        new_tab_cfg.insert("profile_1".into(), "PowerShell|powershell.exe".into());
+        plugin.apply_configuration(new_tab_cfg);
+        assert_eq!(plugin.sidebar_width, 41);
+        assert_eq!(plugin.desired_main_cols_for_screen(), Some(41));
+
+        // Window resize changes screen_cols (320 -> 200): desired cols scales proportionally
+        plugin.tabs[0].display_area_columns = 200;
+        let scaled = plugin.desired_main_cols_for_screen().unwrap();
+        assert!((24..=28).contains(&scaled), "unexpected scaled width: {scaled}");
+
+        // Restore 320 cols and shrink from floor (25 cols -> collapse to slim rail)
+        plugin.tabs[0].display_area_columns = 320;
+        plugin.slots.get_mut(&10).unwrap().cols = 25;
+        plugin.slots.get_mut(&20).unwrap().cols = 25;
+        assert!(plugin.shrink_all_main_slots(10));
+        assert!(plugin.collapsed);
+    }
+
+    #[test]
+    fn normalize_cwd_path_strips_windows_unc_prefix() {
+        assert_eq!(normalize_cwd_path(r"\\?\C:\work\app\"), "C:/work/app");
+        assert_eq!(normalize_cwd_path(r"\\?\C:\"), "C:/");
+        assert_eq!(
+            normalize_cwd_path(r"\\?\UNC\server\share\dir\"),
+            "//server/share/dir"
+        );
+        assert_eq!(normalize_cwd_path(r"C:\Users\pjwqd"), "C:/Users/pjwqd");
+        assert_eq!(normalize_cwd_path("  "), "");
+    }
+
+    #[test]
+    fn persisted_state_kdl_roundtrips_and_parses_in_zellij_046() {
+        let original = PersistedState {
+            width_cols: Some(41),
+            width_percent: Some(13),
+            collapsed: Some(false),
+            tabs: vec![
+                SavedTab {
+                    name: "開発 \"API\" 環境".to_string(),
+                    command: "powershell.exe".to_string(),
+                    args: vec!["-NoLogo".to_string()],
+                    cwd: Some("C:/work/zellij-vertical-tabs".to_string()),
+                },
+                SavedTab {
+                    name: "WSL (Ubuntu)".to_string(),
+                    command: "wsl.exe".to_string(),
+                    args: vec!["-d".to_string(), "Ubuntu".to_string()],
+                    cwd: Some("C:/Users/pjwqd".to_string()),
+                },
+                SavedTab {
+                    name: "CMD".to_string(),
+                    command: "cmd.exe".to_string(),
+                    args: vec![],
+                    cwd: None,
+                },
+            ],
+        };
+
+        let kdl = serialize_persisted_state_kdl(&original);
+
+        // Must be accepted by Zellij 0.46.1's actual KDL layout validator (used by save_layout)
+        let layout = Layout::from_kdl(&kdl, None, None, None)
+            .expect("serialized persisted state must be valid Zellij KDL");
+        assert_eq!(layout.tabs.len(), 3);
+        assert_eq!(layout.tabs[0].0.as_deref(), Some("開発 \"API\" 環境"));
+        match &layout.tabs[0].1.children[0].run {
+            Some(Run::Command(cmd)) => {
+                assert_eq!(cmd.command.to_string_lossy(), "powershell.exe");
+                assert_eq!(cmd.args, vec!["-NoLogo"]);
+                assert_eq!(
+                    cmd.cwd.as_ref().map(|p| p.to_string_lossy().replace('\\', "/")),
+                    Some("C:/work/zellij-vertical-tabs".to_string())
+                );
+            }
+            other => panic!("expected Command pane, got {:?}", other),
+        }
+
+        // Custom lightweight parser must roundtrip every field identically
+        let parsed = parse_persisted_state_kdl(&kdl);
+        assert_eq!(parsed, original);
+    }
+
+    #[test]
+    fn generated_tab_kdl_with_cwd_parses_cwd_in_zellij_046() {
+        let mut cfg = BTreeMap::new();
+        cfg.insert("sidebar_width".into(), "24".into());
+        cfg.insert("state_layout".into(), "_zvt_test_state".into());
+
+        let kdl = build_tab_layout_with_cwd(
+            "バックエンド開発",
+            "powershell.exe",
+            &[],
+            Some(r"\\?\C:\work\my-app\"),
+            DEFAULT_PLUGIN_LOCATION,
+            10,
+            &cfg,
+        );
+        let layout =
+            Layout::from_kdl(&kdl, None, None, None).expect("generated tab KDL with cwd must parse");
+        assert_eq!(layout.tabs.len(), 1);
+        assert_eq!(layout.tabs[0].0.as_deref(), Some("バックエンド開発"));
+        let split = &layout.tabs[0].1.children[0];
+        let main_pane = &split.children[2];
+        match &main_pane.run {
+            Some(Run::Command(cmd)) => {
+                assert_eq!(cmd.command.to_string_lossy(), "powershell.exe");
+                assert_eq!(
+                    cmd.cwd.as_ref().map(|p| p.to_string_lossy().replace('\\', "/")),
+                    Some("C:/work/my-app".to_string())
+                );
+            }
+            other => panic!("expected Command pane, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn dormant_tabs_load_deduplicate_render_wake_and_dismiss() {
+        let mut plugin = VerticalTabsPlugin::default();
+        plugin.ensure_initialized();
+        plugin.permissions_granted = true;
+        plugin.slots.insert(10, SlotState::new(SlotRole::Main));
+        if let Some(s) = plugin.slots.get_mut(&10) {
+            s.rows = 12;
+            s.cols = 24;
+        }
+        plugin.tabs = vec![make_tab(0, 1, "PowerShell", true)];
+        plugin.live_tab_meta.insert(
+            1,
+            LiveTabMeta {
+                command: "powershell.exe".to_string(),
+                args: vec![],
+                cwd: Some("C:/Users/pjwqd".to_string()),
+            },
+        );
+
+        // Saved state has:
+        // 1) Same PowerShell in C:/Users/pjwqd -> deduplicated against startup live tab
+        // 2) PowerShell in a DIFFERENT cwd C:/work/app -> preserved as dormant tab
+        // 3) WSL tab -> preserved as dormant tab
+        let saved = PersistedState {
+            width_cols: Some(41),
+            width_percent: Some(13),
+            collapsed: Some(false),
+            tabs: vec![
+                SavedTab {
+                    name: "PowerShell".to_string(),
+                    command: "powershell.exe".to_string(),
+                    args: vec![],
+                    cwd: Some("C:/Users/pjwqd".to_string()),
+                },
+                SavedTab {
+                    name: "開発環境".to_string(),
+                    command: "powershell.exe".to_string(),
+                    args: vec![],
+                    cwd: Some("C:/work/app".to_string()),
+                },
+                SavedTab {
+                    name: "WSL (Ubuntu)".to_string(),
+                    command: "wsl.exe".to_string(),
+                    args: vec![],
+                    cwd: Some("C:/Users/pjwqd".to_string()),
+                },
+            ],
+        };
+        let raw_kdl = serialize_persisted_state_kdl(&saved);
+        plugin.apply_loaded_persisted_state(saved, raw_kdl);
+
+        assert!(plugin.state_loaded);
+        assert_eq!(plugin.shared_main_cols, Some(41));
+        assert_eq!(plugin.dormant_tabs.len(), 2);
+        assert_eq!(plugin.dormant_tabs[0].name, "開発環境");
+        assert_eq!(plugin.dormant_tabs[1].name, "WSL (Ubuntu)");
+
+        // Layout: Row 0=Ctrl, 1=Sep, 2=Action, 3=Sep, 4=LiveTab(0), 5=DormantHeader(2), 6=Dormant(0), 7=Dormant(1)
+        let plan = plugin.compute_layout(12, 24, false);
+        assert!(matches!(plan.rows[4], RowKind::TabItem { tab_idx: 0, .. }));
+        assert_eq!(plan.rows[5], RowKind::DormantHeader { count: 2 });
+        let (close_start, close_end) = match plan.rows[7] {
+            RowKind::DormantTabItem {
+                dormant_idx: 1,
+                close_start_col,
+                close_end_col,
+            } => (close_start_col, close_end_col),
+            ref other => panic!("expected DormantTabItem(1), got {:?}", other),
+        };
+        assert!(close_end > close_start);
+
+        // Rendering both main and slim modes must include labels without panicking
+        let main_frame = plugin.render_frame_for_slot(12, 24, SlotRole::Main, Some((6, 4)));
+        assert!(main_frame.contains("Saved (2)"));
+        assert!(main_frame.contains("開発環境"));
+        let slim_frame =
+            plugin.render_frame_for_slot(12, SLIM_SIDEBAR_WIDTH, SlotRole::Slim, None);
+        assert!(slim_frame.contains("z1"));
+
+        // Click [x] on dormant tab 1 (Row 7) -> dismissed without launching
+        assert_eq!(
+            plugin.handle_mouse(10, Mouse::LeftClick(7, close_start)),
+            RenderResponse::All
+        );
+        assert_eq!(plugin.dormant_tabs.len(), 1);
+        assert_eq!(plugin.dormant_tabs[0].name, "開発環境");
+        assert!(plugin.pending_launches.is_empty());
+
+        // Click body of dormant tab 0 (Row 6) -> woke into pending launch, preserved in persisted state
+        assert_eq!(
+            plugin.handle_mouse(10, Mouse::LeftClick(6, 4)),
+            RenderResponse::All
+        );
+        assert!(plugin.dormant_tabs.is_empty());
+        assert_eq!(plugin.pending_launches.len(), 1);
+        assert_eq!(plugin.pending_launches[0].name, "開発環境");
+        assert_eq!(
+            plugin.pending_launches[0].meta.cwd.as_deref(),
+            Some("C:/work/app")
+        );
+
+        let next_state = plugin.build_persisted_state();
+        assert_eq!(next_state.tabs.len(), 2);
+        assert_eq!(next_state.tabs[0].name, "PowerShell");
+        assert_eq!(next_state.tabs[1].name, "開発環境");
+        assert_eq!(next_state.tabs[1].cwd.as_deref(), Some("C:/work/app"));
+    }
+
+    #[test]
+    fn pane_update_before_tab_update_is_cached_and_applied_once_tabs_arrive() {
+        let mut plugin = VerticalTabsPlugin::default();
+        plugin.ensure_initialized();
+        plugin.permissions_granted = true;
+
+        // PaneUpdate arrives BEFORE TabUpdate (self.tabs is still empty)
+        let mut panes_map = std::collections::HashMap::new();
+        panes_map.insert(
+            0usize,
+            vec![PaneInfo {
+                id: 7,
+                is_plugin: false,
+                is_focused: true,
+                terminal_command: Some("cmd.exe".to_string()),
+                ..Default::default()
+            }],
+        );
+        assert!(!plugin.handle_pane_update(PaneManifest { panes: panes_map }));
+        assert!(!plugin.pane_manifest_seen);
+
+        // Once tabs arrive, cached manifest is applied cleanly
+        plugin.tabs = vec![make_tab(0, 10, "作業", true)];
+        assert!(plugin.apply_cached_pane_manifest());
+        assert!(plugin.pane_manifest_seen);
+        assert_eq!(plugin.tab_primary_pane.get(&10), Some(&7));
+        assert_eq!(plugin.live_tab_meta[&10].command, "cmd.exe");
+    }
+
+    #[test]
+    fn narrow_main_control_bar_always_preserves_grow_button_and_shrink_collapses_cleanly() {
+        // Even at ultra-narrow Main widths, [+] must NEVER disappear (no dead-end state)
+        for inner_cols in 3..=24 {
+            let ctrl = control_bar_layout(inner_cols, false);
+            assert!(
+                ctrl.grow_end > ctrl.grow_start,
+                "grow button disappeared at inner_cols={inner_cols}: {ctrl:?}"
+            );
+        }
+
+        // At 175-col screen (user's desktop width), 13% = 23 cols (step 1).
+        // Clicking [-] would drop to 8% = 14 cols (< MIN_EXPANDED_COLS=17), so it must
+        // collapse straight into the 7-col slim rail and preserve step 1 for [>|] restore.
+        let mut plugin = VerticalTabsPlugin::default();
+        plugin.ensure_initialized();
+        plugin.permissions_granted = true;
+        plugin.tabs = vec![TabInfo {
+            position: 0,
+            tab_id: 1,
+            name: "PowerShell".to_string(),
+            active: true,
+            display_area_columns: 175,
+            ..Default::default()
+        }];
+        plugin.slots.insert(1, SlotState::new(SlotRole::Slim));
+        let mut main1 = SlotState::new_with_base(SlotRole::Main, 8);
+        main1.cols = 23;
+        main1.current_steps = 1;
+        plugin.slots.insert(10, main1);
+        plugin.shared_resize_steps = Some(1);
+        plugin.shared_main_percent = Some(13);
+
+        assert!(plugin.shrink_all_main_slots(10));
+        assert!(plugin.collapsed);
+        assert_eq!(plugin.shared_resize_steps, Some(1));
+        assert_eq!(plugin.effective_sidebar_percent(), 13);
+
+        // Expanding from slim rail restores step 1 (13%) cleanly
+        plugin.set_collapsed(false);
+        assert!(!plugin.collapsed);
+        assert_eq!(plugin.slots[&10].current_steps, 1);
+    }
+
+    #[test]
+    fn resize_grid_keeps_existing_and_new_tabs_on_exact_same_percent_and_dormant_shows_folder() {
+        assert_eq!(steps_to_percent(0), 8);
+        assert_eq!(steps_to_percent(1), 13);
+        assert_eq!(steps_to_percent(2), 18);
+        assert_eq!(snap_percent_to_steps(12), 1);
+        assert_eq!(snap_percent_to_steps(13), 1);
+        assert_eq!(snap_percent_to_steps(18), 2);
+
+        // Dormant tab with default profile name appends folder leaf for instant recognition
+        let profiles = default_profiles();
+        let default_named = SavedTab {
+            name: "PowerShell".to_string(),
+            command: "powershell.exe".to_string(),
+            args: vec![],
+            cwd: Some("C:/work/my-app".to_string()),
+        };
+        assert_eq!(
+            dormant_display_label(&default_named, &profiles),
+            "PowerShell (my-app)"
+        );
+
+        let custom_named = SavedTab {
+            name: "開発環境".to_string(),
+            command: "powershell.exe".to_string(),
+            args: vec![],
+            cwd: Some("C:/work/my-app".to_string()),
+        };
+        assert_eq!(dormant_display_label(&custom_named, &profiles), "開発環境");
+    }
+
+    #[test]
+    fn powershell_cwd_hook_injects_on_launch_and_strips_on_persist() {
+        // Default PowerShell launch gets the non-invasive CWD sync wrapper
+        let ps_args = effective_launch_args("powershell.exe", &[]);
+        assert_eq!(ps_args.len(), 3);
+        assert_eq!(ps_args[0], "-NoExit");
+        assert_eq!(ps_args[1], "-Command");
+        assert!(ps_args[2].contains(POWERSHELL_CWD_SYNC_MARKER));
+
+        // Custom PowerShell args and non-PowerShell shells stay untouched
+        let custom_ps = effective_launch_args("pwsh.exe", &["-NoLogo".to_string()]);
+        assert_eq!(custom_ps, vec!["-NoLogo"]);
+        let cmd_args = effective_launch_args("cmd.exe", &[]);
+        assert!(cmd_args.is_empty());
+
+        // Persisting strips the internal hook so vertical-tabs-state.kdl stays clean
+        assert!(strip_internal_cwd_hook_args(&ps_args).is_empty());
+        let state = PersistedState {
+            width_cols: Some(23),
+            width_percent: Some(13),
+            collapsed: Some(false),
+            tabs: vec![SavedTab {
+                name: "PowerShell".to_string(),
+                command: "powershell.exe".to_string(),
+                args: ps_args,
+                cwd: Some("C:/Windows/Temp".to_string()),
+            }],
+        };
+        let kdl = serialize_persisted_state_kdl(&state);
+        assert!(!kdl.contains(POWERSHELL_CWD_SYNC_MARKER));
+        let parsed = parse_persisted_state_kdl(&kdl);
+        assert!(parsed.tabs[0].args.is_empty());
+        assert_eq!(parsed.tabs[0].cwd.as_deref(), Some("C:/Windows/Temp"));
     }
 }
