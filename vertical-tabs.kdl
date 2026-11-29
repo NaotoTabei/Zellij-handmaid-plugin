@@ -1,0 +1,36 @@
+// Zellij layout with always-visible vertical tab sidebar, slim collapse rail & profile dropdown
+// Deploy to: C:\Users\pjwqd\AppData\Roaming\Zellij\config\layouts\vertical-tabs.kdl
+// Launch:    zellij --layout vertical-tabs
+
+layout {
+    default_tab_template {
+        pane split_direction="vertical" {
+            // Slim 7-column rail (collapsed to 0 cols while the main sidebar is expanded)
+            pane size=7 borderless=true {
+                plugin location="file:C:/Users/pjwqd/AppData/Roaming/Zellij/data/plugins/vertical-tabs.wasm" {
+                    role "slim"
+                }
+            }
+            // Main resizable vertical tab sidebar (~24 cols initial, expandable by drag or [-]/[+])
+            pane size="8%" borderless=true {
+                plugin location="file:C:/Users/pjwqd/AppData/Roaming/Zellij/data/plugins/vertical-tabs.wasm" {
+                    role "main"
+                    sidebar_width "24"
+                    wheel_mode "auto"
+                    // Profile format: "Display Name|command" or "Display Name|command|arg1|arg2"
+                    profile_1 "PowerShell|powershell.exe"
+                    profile_2 "WSL (Ubuntu)|wsl.exe"
+                    profile_3 "CMD|cmd.exe"
+                    // Example custom profiles:
+                    // profile_4 "WSL Debian|wsl.exe|-d|Debian"
+                    // profile_5 "PowerShell 7|pwsh.exe|-NoLogo"
+                }
+            }
+            children
+        }
+    }
+
+    tab name="PowerShell" focus=true {
+        pane focus=true
+    }
+}

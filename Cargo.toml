@@ -1,0 +1,18 @@
+[package]
+name = "vertical-tabs"
+version = "0.1.0"
+edition = "2021"
+description = "Always-visible vertical tab bar with Windows Terminal-style profile launcher for Zellij"
+
+[dependencies]
+zellij-tile = "0.46.1"
+unicode-width = "0.2"
+
+[dev-dependencies]
+zellij-utils = "0.46.1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
