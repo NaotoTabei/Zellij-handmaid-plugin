@@ -481,7 +481,12 @@ impl VerticalTabsPlugin {
         // Row 0: Top sidebar size/collapse control bar ([|<] ... [-] [+] or [>|])
         plan_rows.push(RowKind::ControlBar(control_bar_layout(inner_cols, compact)));
 
-        // Row 1: Action bar ([ + New ] ... [ v ])
+        // Row 1: Separator line between size control bar and action bar
+        if rows >= 3 && plan_rows.len() < rows {
+            plan_rows.push(RowKind::Separator);
+        }
+
+        // Row 2: Action bar ([ + New ] ... [ v ])
         if plan_rows.len() < rows {
             let (dropdown_start_col, dropdown_end_col) = action_bar_dropdown_cols(inner_cols);
             plan_rows.push(RowKind::ActionBar {
@@ -491,7 +496,7 @@ impl VerticalTabsPlugin {
         }
 
         // Reserve bottom row only while inline renaming is active
-        let show_rename_hint = self.renaming.is_some() && rows >= 6;
+        let show_rename_hint = self.renaming.is_some() && rows >= 7;
         let reserved_bottom = usize::from(show_rename_hint);
 
         // Optional dropdown profile menu immediately below the action bar
@@ -1058,7 +1063,7 @@ impl VerticalTabsPlugin {
                     let _ = write!(out, "{}{}{}", DIM, FG_MUTED, padded);
                 }
                 RowKind::Empty => {
-                    if row_idx == 3 && !self.permissions_granted && self.tabs.is_empty() {
+                    if row_idx == 4 && !self.permissions_granted && self.tabs.is_empty() {
                         let msg =
                             truncate_to_width(" Grant permission (y)", inner_cols, &self.ellipsis);
                         let padded = pad_to_width(&msg, inner_cols);
@@ -2417,7 +2422,8 @@ mod tests {
             make_tab(2, 12, "CMD", false),
         ];
 
-        // Main 24-col sidebar: Row 0 = ControlBar, Row 1 = ActionBar, Row 2 = Separator, Row 3 = Tab 0
+        // Main 24-col sidebar:
+        // Row 0 = ControlBar, Row 1 = Separator, Row 2 = ActionBar, Row 3 = Separator, Row 4 = Tab 0
         let plan = plugin.compute_layout(10, 24, false);
         assert!(matches!(plan.rows[0], RowKind::ControlBar(_)));
         if let RowKind::ControlBar(c) = plan.rows[0] {
@@ -2425,16 +2431,17 @@ mod tests {
             assert_eq!((c.shrink_start, c.shrink_end), (15, 18)); // [-]
             assert_eq!((c.grow_start, c.grow_end), (19, 22)); // [+]
         }
+        assert_eq!(plan.rows[1], RowKind::Separator);
         assert_eq!(
-            plan.rows[1],
+            plan.rows[2],
             RowKind::ActionBar {
                 dropdown_start_col: 17,
                 dropdown_end_col: 22,
             }
         );
-        assert_eq!(plan.rows[2], RowKind::Separator);
+        assert_eq!(plan.rows[3], RowKind::Separator);
         assert_eq!(
-            plan.rows[3],
+            plan.rows[4],
             RowKind::TabItem {
                 tab_idx: 0,
                 close_start_col: 19,
@@ -2442,7 +2449,8 @@ mod tests {
             }
         );
 
-        // Slim 7-col rail: Row 0 = centered [>|], Row 1 = [+][v], Row 2 = Separator, Row 3 = Tab 0
+        // Slim 7-col rail:
+        // Row 0 = centered [>|], Row 1 = Separator, Row 2 = [+][v], Row 3 = Separator, Row 4 = Tab 0
         let slim = plugin.compute_layout(10, SLIM_SIDEBAR_WIDTH, true);
         if let RowKind::ControlBar(c) = slim.rows[0] {
             assert_eq!((c.toggle_start, c.toggle_end), (1, 5)); // [>|]
@@ -2451,10 +2459,11 @@ mod tests {
         } else {
             panic!("Row 0 must be ControlBar");
         }
-        assert!(matches!(slim.rows[1], RowKind::ActionBar { .. }));
-        assert_eq!(slim.rows[2], RowKind::Separator);
+        assert_eq!(slim.rows[1], RowKind::Separator);
+        assert!(matches!(slim.rows[2], RowKind::ActionBar { .. }));
+        assert_eq!(slim.rows[3], RowKind::Separator);
         assert_eq!(
-            slim.rows[3],
+            slim.rows[4],
             RowKind::TabItem {
                 tab_idx: 0,
                 close_start_col: 0,
