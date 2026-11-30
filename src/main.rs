@@ -21,6 +21,8 @@ const BASE_SIDEBAR_PERCENT: usize = 8;
 const RESIZE_STEP_PERCENT: usize = 5;
 const MIN_NATIVE_SHRINK_PERCENT: usize = 10;
 const CWD_POLL_INTERVAL_SECS: f64 = 2.0;
+const MAX_PENDING_SYNC_STALE_RENDERS: u8 = 12;
+const MAX_DRIFT_SYNC_ATTEMPTS: u8 = 2;
 
 const DEFAULT_PLUGIN_LOCATION: &str =
     "file:C:/Users/pjwqd/AppData/Roaming/Zellij/data/plugins/vertical-tabs.wasm";
@@ -92,6 +94,35 @@ impl WheelMode {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+enum NewTabCwdMode {
+    /// Open new profile tabs in each shell's default home directory (~ / wsl --cd ~).
+    #[default]
+    Home,
+    /// Inherit the currently focused pane's working directory (Zellij default).
+    Inherit,
+    /// Open new profile tabs in a fixed custom directory path.
+    Fixed(String),
+}
+
+impl NewTabCwdMode {
+    fn parse(value: &str) -> Self {
+        let trimmed = value.trim();
+        match trimmed.to_ascii_lowercase().as_str() {
+            "" | "home" | "default" | "~" => Self::Home,
+            "inherit" | "current" | "active" => Self::Inherit,
+            _ => {
+                let normalized = normalize_cwd_path(trimmed);
+                if normalized.is_empty() {
+                    Self::Home
+                } else {
+                    Self::Fixed(normalized)
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SlotRole {
     Main,
@@ -106,6 +137,15 @@ struct RenameState {
     buffer: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingSync {
+    target_steps: usize,
+    from_cols: usize,
+    last_seen_cols: usize,
+    screen_cols: usize,
+    stale_renders: u8,
+}
+
 #[derive(Debug, Clone)]
 struct SlotState {
     role: SlotRole,
@@ -117,6 +157,9 @@ struct SlotState {
     observed_step_cols: Option<usize>,
     initial_width_fitted: bool,
     synced_width_epoch: u64,
+    pending_sync: Option<PendingSync>,
+    settled_sync: Option<(usize, usize)>,
+    drift_attempts: u8,
     cursor_visible: bool,
 }
 
@@ -141,8 +184,17 @@ impl SlotState {
             observed_step_cols: None,
             initial_width_fitted: false,
             synced_width_epoch: 0,
+            pending_sync: None,
+            settled_sync: None,
+            drift_attempts: 0,
             cursor_visible: false,
         }
+    }
+
+    fn reset_sync_tracking(&mut self) {
+        self.pending_sync = None;
+        self.settled_sync = None;
+        self.drift_attempts = 0;
     }
 }
 
@@ -254,6 +306,7 @@ struct VerticalTabsPlugin {
     raw_config: BTreeMap<String, String>,
     config_loaded: bool,
     wheel_mode: WheelMode,
+    new_tab_cwd: NewTabCwdMode,
     ellipsis: String,
 
     slots: BTreeMap<SlotId, SlotState>,
@@ -264,8 +317,13 @@ struct VerticalTabsPlugin {
     shared_main_percent: Option<usize>,
     shared_main_screen_cols: Option<usize>,
     shared_resize_steps: Option<usize>,
+    last_known_screen_cols: Option<usize>,
     width_sync_epoch: u64,
     pending_master_resize_slot: Option<SlotId>,
+    slot_to_tab_id: BTreeMap<SlotId, usize>,
+    tab_display_cols: BTreeMap<usize, usize>,
+    #[cfg(test)]
+    test_resize_log: Vec<(SlotId, Resize)>,
 
     permissions_granted: bool,
     last_active_tab_id: Option<usize>,
@@ -285,6 +343,7 @@ struct VerticalTabsPlugin {
     pane_cwds: BTreeMap<u32, String>,
     pending_launches: Vec<PendingLaunch>,
     cwd_timer_armed: bool,
+    state_dirty: bool,
 }
 
 // Custom shared plugin exports equivalent to `register_shared_plugin!(VerticalTabsPlugin)`,
@@ -564,6 +623,11 @@ impl VerticalTabsPlugin {
             .map(|v| WheelMode::parse(v))
             .unwrap_or_default();
 
+        self.new_tab_cwd = configuration
+            .get("new_tab_cwd")
+            .map(|v| NewTabCwdMode::parse(v))
+            .unwrap_or_default();
+
         self.ellipsis = configuration
             .get("ellipsis")
             .map(|v| v.trim().to_string())
@@ -633,24 +697,47 @@ impl VerticalTabsPlugin {
     }
 
     fn sync_all_slots_collapsed(&self) {
-        // Expand the target visible role first, then collapse the hidden role to avoid flicker
+        // Hide the outgoing role FIRST, then reveal the incoming role (prioritizing the active
+        // tab's slots first so the visible sidebar updates before background tabs). Hiding the
+        // outgoing slot before revealing the incoming slot prevents Zellij from recalculating and
+        // resetting the newly revealed slot's width back to 8% when the outgoing slot collapses.
+        let active_tab_id = self.active_tab().map(|t| t.tab_id);
+        let mut hide_active = Vec::new();
+        let mut hide_other = Vec::new();
+        let mut show_active = Vec::new();
+        let mut show_other = Vec::new();
+
         for (&slot_id, slot) in &self.slots {
-            let should_show = match slot.role {
-                SlotRole::Main => !self.collapsed,
-                SlotRole::Slim => self.collapsed,
-            };
-            if should_show {
-                host_set_collapsed_slot(slot_id, false);
-            }
-        }
-        for (&slot_id, slot) in &self.slots {
+            let is_active = active_tab_id
+                .is_some_and(|tid| self.slot_to_tab_id.get(&slot_id) == Some(&tid));
             let should_hide = match slot.role {
                 SlotRole::Main => self.collapsed,
                 SlotRole::Slim => !self.collapsed,
             };
             if should_hide {
-                host_set_collapsed_slot(slot_id, true);
+                if is_active {
+                    hide_active.push(slot_id);
+                } else {
+                    hide_other.push(slot_id);
+                }
+            } else if is_active {
+                show_active.push(slot_id);
+            } else {
+                show_other.push(slot_id);
             }
+        }
+
+        for id in hide_active {
+            host_set_collapsed_slot(id, true);
+        }
+        for id in show_active {
+            host_set_collapsed_slot(id, false);
+        }
+        for id in hide_other {
+            host_set_collapsed_slot(id, true);
+        }
+        for id in show_other {
+            host_set_collapsed_slot(id, false);
         }
     }
 
@@ -663,6 +750,30 @@ impl VerticalTabsPlugin {
         }
     }
 
+    fn active_slim_slot_id(&self) -> Option<SlotId> {
+        if let Some(active_tab_id) = self.active_tab().map(|t| t.tab_id) {
+            if let Some(slot_id) = self.slots.iter().find_map(|(&id, s)| {
+                (s.role == SlotRole::Slim
+                    && self.slot_to_tab_id.get(&id) == Some(&active_tab_id))
+                .then_some(id)
+            }) {
+                return Some(slot_id);
+            }
+        }
+        self.slots
+            .iter()
+            .find(|(_, s)| s.role == SlotRole::Slim)
+            .map(|(&id, _)| id)
+    }
+
+    fn pending_stale_limit(&self) -> u8 {
+        self.tabs
+            .len()
+            .saturating_mul(3)
+            .max(MAX_PENDING_SYNC_STALE_RENDERS as usize)
+            .min(60) as u8
+    }
+
     fn set_collapsed(&mut self, collapsed: bool) {
         if self.renaming.is_some() {
             self.finish_rename(false);
@@ -673,32 +784,88 @@ impl VerticalTabsPlugin {
         for slot in self.slots.values_mut() {
             slot.hover = None;
         }
-        self.sync_all_slots_collapsed();
         if !collapsed {
             let target_steps = self.target_expanded_steps();
             self.shared_resize_steps = Some(target_steps);
             self.shared_main_percent = Some(steps_to_percent(target_steps));
             self.width_sync_epoch = self.width_sync_epoch.saturating_add(1);
-            let main_ids: Vec<SlotId> = self
+            let has_screen = self.has_known_screen_cols();
+            let screen_cols = if has_screen { self.screen_cols() } else { 0 };
+            let active_main = self.active_main_slot_id();
+            let active_slim = self.active_slim_slot_id();
+
+            // 1. Expand and resize the ACTIVE tab completely FIRST (hide slim -> show main ->
+            //    resize main to target_steps) before touching background tabs so the visible
+            //    sidebar snaps straight to target width in lockstep with the terminal pane.
+            if let Some(slim_id) = active_slim {
+                host_set_collapsed_slot(slim_id, true);
+            }
+            if let Some(main_id) = active_main {
+                host_set_collapsed_slot(main_id, false);
+                self.expand_main_slot_to_target(main_id, target_steps, has_screen, screen_cols);
+            }
+
+            // 2. Now update all remaining background tabs
+            let other_slims: Vec<SlotId> = self
                 .slots
                 .iter()
-                .filter(|(_, s)| s.role == SlotRole::Main)
+                .filter(|(&id, s)| s.role == SlotRole::Slim && Some(id) != active_slim)
                 .map(|(&id, _)| id)
                 .collect();
-            // Expanding a collapsed slot resets it to its layout base_percent in Zellij.
-            // Re-apply the exact step delta from each slot's base_percent to target_steps.
-            for id in main_ids {
-                if let Some(slot) = self.slots.get_mut(&id) {
-                    slot.current_steps = snap_percent_to_steps(slot.base_percent);
-                }
-                self.sync_slot_to_steps(id, target_steps);
+            let other_mains: Vec<SlotId> = self
+                .slots
+                .iter()
+                .filter(|(&id, s)| s.role == SlotRole::Main && Some(id) != active_main)
+                .map(|(&id, _)| id)
+                .collect();
+            for id in other_slims {
+                host_set_collapsed_slot(id, true);
             }
+            for id in other_mains {
+                host_set_collapsed_slot(id, false);
+                self.expand_main_slot_to_target(id, target_steps, has_screen, screen_cols);
+            }
+        } else {
+            self.sync_all_slots_collapsed();
         }
         if self.permissions_granted {
-            self.sync_all_slots_unselectable();
             move_focus(Direction::Right);
         }
-        self.persist_state_if_ready();
+        // Mark state dirty and flush asynchronously on the periodic timer / BeforeClose so
+        // synchronous disk save_layout I/O never stalls collapse/expand responsiveness.
+        self.state_dirty = true;
+    }
+
+    fn expand_main_slot_to_target(
+        &mut self,
+        id: SlotId,
+        target_steps: usize,
+        has_screen: bool,
+        screen_cols: usize,
+    ) {
+        let expected_base_cols = if let Some(slot) = self.slots.get_mut(&id) {
+            slot.reset_sync_tracking();
+            slot.current_steps = snap_percent_to_steps(slot.base_percent);
+            slot.synced_width_epoch = 0;
+            if has_screen {
+                let base_cols = percent_to_cols(slot.base_percent, screen_cols);
+                slot.cols = base_cols;
+                base_cols
+            } else {
+                slot.cols
+            }
+        } else {
+            0
+        };
+        if self.is_slot_at_current_screen(id) {
+            self.sync_slot_to_steps(id, target_steps, None);
+            if let Some(slot) = self.slots.get_mut(&id) {
+                if let Some(ref mut pending) = slot.pending_sync {
+                    pending.from_cols = expected_base_cols;
+                    pending.last_seen_cols = expected_base_cols;
+                }
+            }
+        }
     }
 
     fn active_tab(&self) -> Option<&TabInfo> {
@@ -797,28 +964,96 @@ impl VerticalTabsPlugin {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn effective_sidebar_percent(&self) -> usize {
         steps_to_percent(self.target_expanded_steps())
     }
 
-    fn sync_slot_to_steps(&mut self, slot_id: SlotId, target_steps: usize) {
-        let current_steps = {
-            let Some(slot) = self.slots.get(&slot_id) else {
+    fn active_main_slot_id(&self) -> Option<SlotId> {
+        if let Some(active_tab_id) = self.active_tab().map(|t| t.tab_id) {
+            if let Some(slot_id) = self.slots.iter().find_map(|(&id, s)| {
+                (s.role == SlotRole::Main
+                    && self.slot_to_tab_id.get(&id) == Some(&active_tab_id))
+                .then_some(id)
+            }) {
+                return Some(slot_id);
+            }
+        }
+        self.slots
+            .iter()
+            .find(|(_, s)| s.role == SlotRole::Main)
+            .map(|(&id, _)| id)
+    }
+
+    fn is_slot_on_active_tab(&self, slot_id: SlotId) -> bool {
+        if self.tabs.len() <= 1 {
+            return true;
+        }
+        let Some(active_tab_id) = self.active_tab().map(|t| t.tab_id) else {
+            return true;
+        };
+        if let Some(&tab_id) = self.slot_to_tab_id.get(&slot_id) {
+            return tab_id == active_tab_id;
+        }
+        // Fallback for a brand-new Main slot (e.g. spawned while collapsed) before its first
+        // PaneUpdate registers `slot_to_tab_id`: if no other Main slot owns the active tab yet,
+        // treat this newly rendered Main slot as belonging to the active tab.
+        let active_tab_already_has_main = self.slots.iter().any(|(&id, s)| {
+            s.role == SlotRole::Main && self.slot_to_tab_id.get(&id) == Some(&active_tab_id)
+        });
+        !active_tab_already_has_main
+    }
+
+    fn is_slot_at_current_screen(&self, slot_id: SlotId) -> bool {
+        if !self.has_known_screen_cols() {
+            return true;
+        }
+        if self.is_slot_on_active_tab(slot_id) {
+            return true;
+        }
+        let current_screen = self.screen_cols();
+        self.slot_to_tab_id
+            .get(&slot_id)
+            .and_then(|tab_id| self.tab_display_cols.get(tab_id))
+            .is_none_or(|&tab_cols| tab_cols == 0 || tab_cols.abs_diff(current_screen) <= 1)
+    }
+
+    fn sync_slot_to_steps(
+        &mut self,
+        slot_id: SlotId,
+        target_steps: usize,
+        observed_cols: Option<usize>,
+    ) {
+        let has_screen = self.has_known_screen_cols();
+        let screen_cols = if has_screen { self.screen_cols() } else { 0 };
+        let at_current_screen = self.is_slot_at_current_screen(slot_id);
+
+        let (current_steps, from_cols) = {
+            let Some(slot) = self.slots.get_mut(&slot_id) else {
                 return;
             };
             if slot.role != SlotRole::Main {
                 return;
             }
-            slot.current_steps
+            if let Some(obs_cols) = observed_cols.filter(|&c| c > 0) {
+                if has_screen && at_current_screen && slot.pending_sync.is_none() {
+                    slot.current_steps = nearest_steps_for_cols(obs_cols, screen_cols);
+                }
+            }
+            let from_cols = observed_cols.filter(|&c| c > 0).unwrap_or(slot.cols);
+            (slot.current_steps, from_cols)
         };
 
+        let mut sent = false;
         if target_steps > current_steps {
             for _ in 0..(target_steps - current_steps) {
                 self.send_resize_step(slot_id, Resize::Increase);
+                sent = true;
             }
         } else if current_steps > target_steps {
             for _ in 0..(current_steps - target_steps) {
                 self.send_resize_step(slot_id, Resize::Decrease);
+                sent = true;
             }
         }
 
@@ -827,6 +1062,16 @@ impl VerticalTabsPlugin {
             slot.current_steps = target_steps;
             slot.synced_width_epoch = epoch;
             slot.initial_width_fitted = true;
+            if sent {
+                slot.pending_sync = Some(PendingSync {
+                    target_steps,
+                    from_cols,
+                    last_seen_cols: from_cols,
+                    screen_cols,
+                    stale_renders: 0,
+                });
+                slot.settled_sync = None;
+            }
         }
     }
 
@@ -875,16 +1120,18 @@ impl VerticalTabsPlugin {
             steps_to_percent(0)
         };
         self.shared_main_percent = Some(pct);
-        self.persist_state_if_ready();
+        self.state_dirty = true;
     }
 
-    fn send_resize_step(&self, slot_id: SlotId, resize: Resize) {
+    fn send_resize_step(&mut self, slot_id: SlotId, resize: Resize) {
+        #[cfg(test)]
+        self.test_resize_log.push((slot_id, resize));
         let strategy = ResizeStrategy {
             resize,
             direction: Some(Direction::Right),
             invert_on_boundaries: false,
         };
-        resize_pane_with_id(strategy, PaneId::Plugin(slot_id));
+        host_resize_pane_with_id(strategy, PaneId::Plugin(slot_id));
     }
 
     fn grow_all_main_slots(&mut self, source_slot_id: SlotId) {
@@ -894,15 +1141,19 @@ impl VerticalTabsPlugin {
         let source_cols = self.live_slot_cols(source_slot_id);
         let screen_cols = self.screen_cols();
         let max_cols = self.max_allowed_width();
-        let current_steps = self.current_resize_steps();
+        let current_steps = self.target_expanded_steps();
         let max_steps = max_steps_for_screen(screen_cols);
         if source_cols == 0 || source_cols >= max_cols || current_steps >= max_steps {
             return;
         }
 
         let next_steps = (current_steps + 1).min(max_steps);
-        let step = self.observed_or_estimated_step(source_slot_id);
-        let expected_cols = source_cols.saturating_add(step).min(max_cols);
+        let expected_cols = if self.has_known_screen_cols() {
+            percent_to_cols(steps_to_percent(next_steps), screen_cols).min(max_cols)
+        } else {
+            let step = self.observed_or_estimated_step(source_slot_id);
+            source_cols.saturating_add(step).min(max_cols)
+        };
 
         self.width_sync_epoch = self.width_sync_epoch.saturating_add(1);
         self.shared_resize_steps = Some(next_steps);
@@ -918,11 +1169,33 @@ impl VerticalTabsPlugin {
             .collect();
 
         for id in main_ids {
-            self.sync_slot_to_steps(id, next_steps);
-            if id != source_slot_id {
+            if self.is_slot_at_current_screen(id) {
+                let obs_cols = if self
+                    .slots
+                    .get(&id)
+                    .is_some_and(|s| s.pending_sync.is_none())
+                {
+                    let live = self.live_slot_cols(id);
+                    (live > 0).then_some(live)
+                } else {
+                    None
+                };
                 if let Some(slot) = self.slots.get_mut(&id) {
-                    slot.cols = expected_cols;
+                    slot.settled_sync = None;
+                    slot.drift_attempts = 0;
                 }
+                self.sync_slot_to_steps(id, next_steps, obs_cols);
+                if id != source_slot_id {
+                    if let Some(slot) = self.slots.get_mut(&id) {
+                        slot.cols = expected_cols;
+                    }
+                }
+            } else if let Some(slot) = self.slots.get_mut(&id) {
+                // Inactive tab is still in an old screen-width coordinate space (Zellij defers
+                // resizing inactive tabs until activation). Leave it stale so its first active
+                // render self-heals cleanly to `next_steps`.
+                slot.reset_sync_tracking();
+                slot.synced_width_epoch = 0;
             }
         }
     }
@@ -937,7 +1210,7 @@ impl VerticalTabsPlugin {
         }
         let source_cols = self.live_slot_cols(source_slot_id);
         let screen_cols = self.screen_cols();
-        let current_steps = self.current_resize_steps();
+        let current_steps = self.target_expanded_steps();
         let min_usable = if self.has_known_screen_cols() {
             min_usable_steps_for_screen(screen_cols)
         } else {
@@ -951,7 +1224,7 @@ impl VerticalTabsPlugin {
         };
 
         let hits_floor = current_steps == 0
-            || !can_shrink_natively(source_cols, screen_cols)
+            || (!self.has_known_screen_cols() && !can_shrink_natively(source_cols, screen_cols))
             || (self.has_known_screen_cols()
                 && (current_steps <= min_usable || predicted_cols < MIN_EXPANDED_COLS));
 
@@ -967,10 +1240,14 @@ impl VerticalTabsPlugin {
             return false;
         }
 
-        let step = self.observed_or_estimated_step(source_slot_id);
-        let expected_cols = source_cols
-            .saturating_sub(step)
-            .max(MIN_EXPANDED_COLS);
+        let expected_cols = if self.has_known_screen_cols() {
+            predicted_cols.max(MIN_EXPANDED_COLS)
+        } else {
+            let step = self.observed_or_estimated_step(source_slot_id);
+            source_cols
+                .saturating_sub(step)
+                .max(MIN_EXPANDED_COLS)
+        };
 
         self.width_sync_epoch = self.width_sync_epoch.saturating_add(1);
         self.shared_resize_steps = Some(next_steps);
@@ -986,30 +1263,49 @@ impl VerticalTabsPlugin {
             .collect();
 
         for id in main_ids {
-            self.sync_slot_to_steps(id, next_steps);
-            if id != source_slot_id {
+            if self.is_slot_at_current_screen(id) {
+                let obs_cols = if self
+                    .slots
+                    .get(&id)
+                    .is_some_and(|s| s.pending_sync.is_none())
+                {
+                    let live = self.live_slot_cols(id);
+                    (live > 0).then_some(live)
+                } else {
+                    None
+                };
                 if let Some(slot) = self.slots.get_mut(&id) {
-                    slot.cols = expected_cols;
+                    slot.settled_sync = None;
+                    slot.drift_attempts = 0;
                 }
+                self.sync_slot_to_steps(id, next_steps, obs_cols);
+                if id != source_slot_id {
+                    if let Some(slot) = self.slots.get_mut(&id) {
+                        slot.cols = expected_cols;
+                    }
+                }
+            } else if let Some(slot) = self.slots.get_mut(&id) {
+                slot.reset_sync_tracking();
+                slot.synced_width_epoch = 0;
             }
         }
 
         false
     }
 
-    fn maybe_fit_initial_width(&mut self, slot_id: SlotId, cols: usize) {
+    fn maybe_fit_initial_width(&mut self, slot_id: SlotId, cols: usize) -> bool {
         if !self.permissions_granted || cols == 0 || !self.has_known_screen_cols() {
-            return;
+            return false;
         }
         if !self.persist_disabled && !self.state_loaded {
-            return;
+            return false;
         }
         let should_fit = self
             .slots
             .get(&slot_id)
             .is_some_and(|s| s.role == SlotRole::Main && !s.initial_width_fitted);
         if !should_fit {
-            return;
+            return false;
         }
         let target_steps = self.target_expanded_steps();
         if self.shared_resize_steps.is_none() {
@@ -1017,23 +1313,163 @@ impl VerticalTabsPlugin {
             self.shared_main_percent = Some(steps_to_percent(target_steps));
         }
         if !self.collapsed {
-            self.sync_slot_to_steps(slot_id, target_steps);
+            self.sync_slot_to_steps(slot_id, target_steps, Some(cols));
         } else if let Some(slot) = self.slots.get_mut(&slot_id) {
             slot.initial_width_fitted = true;
             slot.synced_width_epoch = self.width_sync_epoch;
         }
+        true
     }
 
     fn maybe_sync_slot_to_shared_width(&mut self, slot_id: SlotId, cols: usize) {
-        if !self.permissions_granted
-            || self.collapsed
-            || cols == 0
-            || self.pending_master_resize_slot == Some(slot_id)
+        if !self.permissions_granted || self.collapsed || cols == 0 {
+            return;
+        }
+        if !self.persist_disabled && !self.state_loaded {
+            return;
+        }
+        if self
+            .slots
+            .get(&slot_id)
+            .is_none_or(|s| s.role != SlotRole::Main)
         {
             return;
         }
-        let epoch = self.width_sync_epoch;
+
         let target_steps = self.target_expanded_steps();
+        let has_screen = self.has_known_screen_cols();
+        let screen_cols = if has_screen { self.screen_cols() } else { 0 };
+        let on_active_tab = self.is_slot_on_active_tab(slot_id);
+        let at_current_screen = self.is_slot_at_current_screen(slot_id);
+        let stale_limit = self.pending_stale_limit();
+
+        // 1. Track asynchronous multi-step batch resize completion without overshooting:
+        // Zellij may deliver intermediate renders while draining a multi-step batch. As long as
+        // `cols` is moving toward `target_steps`, absorb those renders without re-sending.
+        let pending_opt = self.slots.get(&slot_id).and_then(|s| s.pending_sync);
+        if let Some(mut pending) = pending_opt {
+            if pending.target_steps != target_steps || pending.screen_cols != screen_cols {
+                if let Some(slot) = self.slots.get_mut(&slot_id) {
+                    slot.pending_sync = None;
+                }
+            } else if has_screen && at_current_screen {
+                let obs = nearest_steps_for_cols(cols, screen_cols);
+                if obs == pending.target_steps {
+                    if let Some(slot) = self.slots.get_mut(&slot_id) {
+                        slot.pending_sync = None;
+                        slot.current_steps = target_steps;
+                        slot.synced_width_epoch = self.width_sync_epoch;
+                        slot.drift_attempts = 0;
+                        slot.settled_sync = None;
+                    }
+                    return;
+                }
+                if cols != pending.last_seen_cols {
+                    // Only reset stale counter on a meaningful step change (or >= 2 cols), so a
+                    // 1-col rounding jitter (e.g. 18 <-> 19) cannot stall convergence indefinitely.
+                    let prev_obs = nearest_steps_for_cols(pending.last_seen_cols, screen_cols);
+                    let meaningful_move =
+                        obs != prev_obs || cols.abs_diff(pending.last_seen_cols) >= 2;
+                    pending.last_seen_cols = cols;
+                    if meaningful_move {
+                        pending.stale_renders = 0;
+                    } else {
+                        pending.stale_renders = pending.stale_renders.saturating_add(1);
+                    }
+                    if pending.stale_renders <= stale_limit {
+                        if let Some(slot) = self.slots.get_mut(&slot_id) {
+                            slot.pending_sync = Some(pending);
+                            slot.current_steps = obs;
+                        }
+                        return;
+                    }
+                    if let Some(slot) = self.slots.get_mut(&slot_id) {
+                        slot.pending_sync = None;
+                        slot.current_steps = obs;
+                    }
+                } else {
+                    pending.stale_renders = pending.stale_renders.saturating_add(1);
+                    if pending.stale_renders <= stale_limit {
+                        if let Some(slot) = self.slots.get_mut(&slot_id) {
+                            slot.pending_sync = Some(pending);
+                        }
+                        return;
+                    }
+                    if let Some(slot) = self.slots.get_mut(&slot_id) {
+                        slot.pending_sync = None;
+                        slot.current_steps = obs;
+                        if pending.last_seen_cols == pending.from_cols {
+                            slot.settled_sync = Some((screen_cols, target_steps));
+                            return;
+                        }
+                    }
+                }
+            } else if cols != pending.last_seen_cols {
+                if let Some(slot) = self.slots.get_mut(&slot_id) {
+                    slot.pending_sync = None;
+                }
+            } else {
+                pending.stale_renders = pending.stale_renders.saturating_add(1);
+                if let Some(slot) = self.slots.get_mut(&slot_id) {
+                    if pending.stale_renders <= stale_limit {
+                        slot.pending_sync = Some(pending);
+                        return;
+                    }
+                    slot.pending_sync = None;
+                    slot.settled_sync = Some((screen_cols, target_steps));
+                }
+                return;
+            }
+        }
+
+        if self.pending_master_resize_slot == Some(slot_id) {
+            return;
+        }
+        if !at_current_screen {
+            return;
+        }
+
+        // 2. Closed-loop drift detection on the active tab:
+        // Zellij resets panes back to their KDL `base_percent` whenever the terminal window
+        // resizes (deferred until an inactive tab becomes active). Send the full step delta in
+        // one batch so the sidebar snaps smoothly in one jump; `PendingSync` prevents overshoot.
+        let epoch = self.width_sync_epoch;
+        if has_screen {
+            if !on_active_tab {
+                return;
+            }
+            if let Some(tab_id) = self.slot_to_tab_id.get(&slot_id) {
+                if let Some(&tab_cols) = self.tab_display_cols.get(tab_id) {
+                    if tab_cols > 0 && tab_cols.abs_diff(screen_cols) > 1 {
+                        return;
+                    }
+                }
+            }
+            let observed_steps = nearest_steps_for_cols(cols, screen_cols);
+            if observed_steps == target_steps {
+                if let Some(slot) = self.slots.get_mut(&slot_id) {
+                    slot.current_steps = target_steps;
+                    slot.synced_width_epoch = epoch;
+                    slot.drift_attempts = 0;
+                    slot.settled_sync = None;
+                }
+                return;
+            }
+            let can_heal = self.slots.get(&slot_id).is_some_and(|s| {
+                s.settled_sync != Some((screen_cols, target_steps))
+                    && s.drift_attempts < MAX_DRIFT_SYNC_ATTEMPTS
+            });
+            if !can_heal {
+                return;
+            }
+            if let Some(slot) = self.slots.get_mut(&slot_id) {
+                slot.drift_attempts = slot.drift_attempts.saturating_add(1);
+            }
+            self.sync_slot_to_steps(slot_id, target_steps, Some(cols));
+            return;
+        }
+
+        // 3. Epoch-based fallback for headless sessions (screen_cols unknown)
         let needs_sync = self.slots.get(&slot_id).is_some_and(|s| {
             s.role == SlotRole::Main
                 && (s.synced_width_epoch < epoch || s.current_steps != target_steps)
@@ -1041,7 +1477,7 @@ impl VerticalTabsPlugin {
         if !needs_sync {
             return;
         }
-        self.sync_slot_to_steps(slot_id, target_steps);
+        self.sync_slot_to_steps(slot_id, target_steps, None);
     }
 
     fn build_list_entries(&self) -> Vec<ListEntry> {
@@ -1224,6 +1660,17 @@ impl VerticalTabsPlugin {
         args: &[String],
         cwd: Option<&str>,
     ) {
+        self.launch_tab_with_meta_and_launch_args(tab_name, command, args, args, cwd);
+    }
+
+    fn launch_tab_with_meta_and_launch_args(
+        &mut self,
+        tab_name: &str,
+        command: &str,
+        saved_args: &[String],
+        launch_args: &[String],
+        cwd: Option<&str>,
+    ) {
         self.ensure_initialized();
         if self.renaming.is_some() {
             self.finish_rename(false);
@@ -1232,12 +1679,18 @@ impl VerticalTabsPlugin {
 
         let plugin_location = self.resolved_plugin_location();
         let current_cols = self.active_main_width();
-        let width_percent = self.effective_sidebar_percent();
+        // Always spawn every tab with the exact same `BASE_SIDEBAR_PERCENT` (8%) layout base so
+        // Zellij resets all tabs identically on window resize or collapse/expand; the shared
+        // target step width is then applied uniformly via closed-loop sync.
+        let layout_base_percent = BASE_SIDEBAR_PERCENT;
 
         let mut next_config = self.raw_config.clone();
         next_config.insert("role".to_string(), "main".to_string());
         next_config.insert("sidebar_width".to_string(), current_cols.to_string());
-        next_config.insert("base_percent".to_string(), width_percent.to_string());
+        next_config.insert(
+            "base_percent".to_string(),
+            layout_base_percent.to_string(),
+        );
 
         let normalized_cwd = cwd
             .map(normalize_cwd_path)
@@ -1246,10 +1699,10 @@ impl VerticalTabsPlugin {
         let kdl = build_tab_layout_with_cwd(
             tab_name,
             command,
-            args,
+            launch_args,
             normalized_cwd.as_deref(),
             &plugin_location,
-            width_percent,
+            layout_base_percent,
             &next_config,
         );
         #[cfg_attr(not(target_arch = "wasm32"), allow(unused_mut))]
@@ -1263,20 +1716,23 @@ impl VerticalTabsPlugin {
             let fallback_kdl = build_tab_layout_with_cwd(
                 tab_name,
                 command,
-                args,
+                launch_args,
                 None,
                 &plugin_location,
-                width_percent,
+                layout_base_percent,
                 &next_config,
             );
             created_ids = host_new_tabs_with_layout(&fallback_kdl);
             effective_cwd = None;
         }
 
+        // Do not store symbolic "~" in live metadata; let PaneUpdate's get_pane_cwd() populate
+        // the resolved absolute home path cleanly so dormant deduplication stays exact.
+        let meta_cwd = effective_cwd.filter(|c| c != "~");
         let meta = LiveTabMeta {
             command: command.to_string(),
-            args: args.to_vec(),
-            cwd: effective_cwd,
+            args: saved_args.to_vec(),
+            cwd: meta_cwd,
         };
 
         if let Some(&created_tab_id) = created_ids.first() {
@@ -1304,7 +1760,15 @@ impl VerticalTabsPlugin {
         let Some(profile) = self.profiles.get(profile_idx).cloned() else {
             return;
         };
-        self.launch_tab_with_meta(&profile.name, &profile.command, &profile.args, None);
+        let (launch_args, launch_cwd) =
+            resolve_new_profile_launch(&profile.command, &profile.args, &self.new_tab_cwd);
+        self.launch_tab_with_meta_and_launch_args(
+            &profile.name,
+            &profile.command,
+            &profile.args,
+            &launch_args,
+            launch_cwd.as_deref(),
+        );
     }
 
     fn wake_dormant_tab(&mut self, dormant_idx: usize) -> bool {
@@ -1466,6 +1930,7 @@ impl VerticalTabsPlugin {
         match host_save_layout(&layout_name, &kdl, true) {
             Ok(()) => {
                 self.last_saved_kdl = kdl;
+                self.state_dirty = false;
             }
             Err(err) => {
                 eprintln!(
@@ -1524,6 +1989,13 @@ impl VerticalTabsPlugin {
                 self.shared_main_cols = Some(cols);
             }
             self.width_sync_epoch = self.width_sync_epoch.saturating_add(1);
+            self.pending_master_resize_slot = None;
+            for slot in self.slots.values_mut() {
+                if slot.role == SlotRole::Main {
+                    slot.reset_sync_tracking();
+                    slot.synced_width_epoch = 0;
+                }
+            }
         } else if let Some(cols) = state
             .width_cols
             .filter(|&c| (MIN_SIDEBAR_COLS..=MAX_SIDEBAR_COLS).contains(&c))
@@ -1539,6 +2011,13 @@ impl VerticalTabsPlugin {
                 None
             };
             self.width_sync_epoch = self.width_sync_epoch.saturating_add(1);
+            self.pending_master_resize_slot = None;
+            for slot in self.slots.values_mut() {
+                if slot.role == SlotRole::Main {
+                    slot.reset_sync_tracking();
+                    slot.synced_width_epoch = 0;
+                }
+            }
         }
 
         if state.collapsed == Some(true) && self.has_slim_peer() {
@@ -1586,6 +2065,10 @@ impl VerticalTabsPlugin {
         self.live_tab_meta.retain(|id, _| current_ids.contains(id));
         self.tab_primary_pane
             .retain(|id, _| current_ids.contains(id));
+        self.tab_display_cols
+            .retain(|id, _| current_ids.contains(id));
+        self.slot_to_tab_id
+            .retain(|_, tab_id| current_ids.contains(tab_id));
         self.pane_to_tab
             .retain(|_, tab_id| current_ids.contains(tab_id));
         let active_panes: BTreeSet<u32> = self.pane_to_tab.keys().copied().collect();
@@ -1650,9 +2133,22 @@ impl VerticalTabsPlugin {
                 continue;
             };
 
+            let mut tab_max_right = 0usize;
             let mut primary: Option<&PaneInfo> = None;
             for pane in panes {
-                if pane.is_plugin || pane.exited {
+                if !pane.is_floating && !pane.is_suppressed && !pane.exited && !pane.is_collapsed {
+                    let right_edge = pane.pane_x.saturating_add(pane.pane_columns);
+                    if right_edge > tab_max_right {
+                        tab_max_right = right_edge;
+                    }
+                }
+                if pane.is_plugin {
+                    if !pane.exited {
+                        self.slot_to_tab_id.insert(pane.id, tab.tab_id);
+                    }
+                    continue;
+                }
+                if pane.exited {
                     continue;
                 }
                 self.pane_to_tab.insert(pane.id, tab.tab_id);
@@ -1670,10 +2166,16 @@ impl VerticalTabsPlugin {
                     primary = Some(pane);
                 }
             }
+            if tab_max_right > 0 {
+                self.tab_display_cols.insert(tab.tab_id, tab_max_right);
+            }
 
             if let Some(primary_pane) = primary {
                 self.tab_primary_pane.insert(tab.tab_id, primary_pane.id);
-                if self.permissions_granted {
+                // Only query synchronous get_pane_cwd() once per newly seen pane here; ongoing
+                // CWD updates are handled asynchronously by the 2s Timer, CwdChanged, and
+                // BeforeClose so burst PaneUpdates during collapse/expand never stall UI input!
+                if self.permissions_granted && !self.pane_cwds.contains_key(&primary_pane.id) {
                     if let Some(cwd) = self.detect_pane_cwd(primary_pane.id) {
                         self.pane_cwds.insert(primary_pane.id, cwd);
                     }
@@ -1817,6 +2319,47 @@ impl VerticalTabsPlugin {
         move_focus(Direction::Right);
     }
 
+    fn handle_control_bar_click(
+        &mut self,
+        slot_id: SlotId,
+        is_slim: bool,
+        cols: usize,
+        ctrl: ControlBarLayout,
+        col: usize,
+    ) -> RenderResponse {
+        // Ignore stale clicks delivered to an outgoing slot mid-transition (e.g. Main slot
+        // receiving a queued click right after collapsing into Slim).
+        if is_slim != self.collapsed {
+            return RenderResponse::Nothing;
+        }
+        self.dropdown_open = false;
+        let inner_cols = content_width(cols);
+        let hit_toggle = (is_slim && col < inner_cols)
+            || (ctrl.toggle_end > ctrl.toggle_start
+                && col >= ctrl.toggle_start
+                && col < ctrl.toggle_end);
+        if hit_toggle {
+            self.set_collapsed(!self.collapsed);
+            RenderResponse::All
+        } else if !is_slim
+            && ctrl.shrink_end > ctrl.shrink_start
+            && col >= ctrl.shrink_start
+            && col < ctrl.shrink_end
+        {
+            self.shrink_all_main_slots(slot_id);
+            RenderResponse::All
+        } else if !is_slim
+            && ctrl.grow_end > ctrl.grow_start
+            && col >= ctrl.grow_start
+            && col < ctrl.grow_end
+        {
+            self.grow_all_main_slots(slot_id);
+            RenderResponse::All
+        } else {
+            RenderResponse::Nothing
+        }
+    }
+
     fn handle_mouse(&mut self, slot_id: SlotId, mouse: Mouse) -> RenderResponse {
         let Some(slot_snapshot) = self.slots.get(&slot_id).cloned() else {
             return RenderResponse::Nothing;
@@ -1862,30 +2405,7 @@ impl VerticalTabsPlugin {
                 };
                 match kind {
                     RowKind::ControlBar(ctrl) => {
-                        self.dropdown_open = false;
-                        if ctrl.toggle_end > ctrl.toggle_start
-                            && col >= ctrl.toggle_start
-                            && col < ctrl.toggle_end
-                        {
-                            self.set_collapsed(!self.collapsed);
-                            RenderResponse::All
-                        } else if !is_slim
-                            && ctrl.shrink_end > ctrl.shrink_start
-                            && col >= ctrl.shrink_start
-                            && col < ctrl.shrink_end
-                        {
-                            self.shrink_all_main_slots(slot_id);
-                            RenderResponse::All
-                        } else if !is_slim
-                            && ctrl.grow_end > ctrl.grow_start
-                            && col >= ctrl.grow_start
-                            && col < ctrl.grow_end
-                        {
-                            self.grow_all_main_slots(slot_id);
-                            RenderResponse::All
-                        } else {
-                            RenderResponse::Nothing
-                        }
+                        self.handle_control_bar_click(slot_id, is_slim, cols, ctrl, col)
                     }
                     RowKind::ActionBar {
                         dropdown_start_col,
@@ -1992,13 +2512,52 @@ impl VerticalTabsPlugin {
                 }
             }
             Mouse::DoubleClick(line, col) => {
-                if line < 0 || is_slim {
+                if line < 0 {
                     return RenderResponse::Nothing;
                 }
-                if self.try_start_rename_at(slot_id, &plan, line as usize, col) {
-                    RenderResponse::All
-                } else {
-                    RenderResponse::Nothing
+                let row = line as usize;
+                let Some(kind) = plan.rows.get(row).cloned() else {
+                    return RenderResponse::Nothing;
+                };
+                match kind {
+                    // Clicking [|<] then immediately clicking [>|] (same coordinates) or rapidly
+                    // tapping [-] / [+] arrives from Zellij as Mouse::DoubleClick. Handle control
+                    // bar & overflow buttons identically to LeftClick so there is zero lag.
+                    RowKind::ControlBar(ctrl) => {
+                        self.handle_control_bar_click(slot_id, is_slim, cols, ctrl, col)
+                    }
+                    RowKind::OverflowUp { .. } => {
+                        self.dropdown_open = false;
+                        let prev = self.scroll_offset;
+                        self.scroll_offset = self.scroll_offset.saturating_sub(1);
+                        if self.scroll_offset != prev {
+                            RenderResponse::All
+                        } else {
+                            RenderResponse::Nothing
+                        }
+                    }
+                    RowKind::OverflowDown { .. } => {
+                        self.dropdown_open = false;
+                        let prev = self.scroll_offset;
+                        self.scroll_offset = clamp_scroll_offset(
+                            self.list_entry_count(),
+                            plan.list_rows,
+                            self.scroll_offset.saturating_add(1),
+                        );
+                        if self.scroll_offset != prev {
+                            RenderResponse::All
+                        } else {
+                            RenderResponse::Nothing
+                        }
+                    }
+                    RowKind::TabItem { .. } if !is_slim => {
+                        if self.try_start_rename_at(slot_id, &plan, row, col) {
+                            RenderResponse::All
+                        } else {
+                            RenderResponse::Nothing
+                        }
+                    }
+                    _ => RenderResponse::Nothing,
                 }
             }
             Mouse::RightClick(line, col) => {
@@ -2859,6 +3418,7 @@ impl ZellijSharedPlugin for VerticalTabsPlugin {
 
     fn slot_removed(&mut self, slot_id: SlotId) {
         self.slots.remove(&slot_id);
+        self.slot_to_tab_id.remove(&slot_id);
         if self.pending_master_resize_slot == Some(slot_id) {
             self.pending_master_resize_slot = None;
         }
@@ -2888,12 +3448,7 @@ impl ZellijSharedPlugin for VerticalTabsPlugin {
                 RenderResponse::All
             }
             "vtabs_grow" => {
-                if let Some(&main_id) = self
-                    .slots
-                    .iter()
-                    .find(|(_, s)| s.role == SlotRole::Main)
-                    .map(|(id, _)| id)
-                {
+                if let Some(main_id) = self.active_main_slot_id() {
                     if self.collapsed {
                         self.set_collapsed(false);
                     }
@@ -2902,12 +3457,7 @@ impl ZellijSharedPlugin for VerticalTabsPlugin {
                 RenderResponse::All
             }
             "vtabs_shrink" => {
-                if let Some(&main_id) = self
-                    .slots
-                    .iter()
-                    .find(|(_, s)| s.role == SlotRole::Main)
-                    .map(|(id, _)| id)
-                {
+                if let Some(main_id) = self.active_main_slot_id() {
                     self.shrink_all_main_slots(main_id);
                 }
                 RenderResponse::All
@@ -2918,13 +3468,9 @@ impl ZellijSharedPlugin for VerticalTabsPlugin {
                 RenderResponse::All
             }
             "vtabs_rename_active" => {
-                if let (Some(&main_id), Some(active_idx)) = (
-                    self.slots
-                        .iter()
-                        .find(|(_, s)| s.role == SlotRole::Main)
-                        .map(|(id, _)| id),
-                    self.active_tab_index(),
-                ) {
+                if let (Some(main_id), Some(active_idx)) =
+                    (self.active_main_slot_id(), self.active_tab_index())
+                {
                     if self.start_rename(main_id, active_idx) {
                         return RenderResponse::All;
                     }
@@ -3007,6 +3553,27 @@ impl ZellijSharedPlugin for VerticalTabsPlugin {
                 self.last_active_tab_id = new_active_id;
                 self.reconcile_live_tabs(&previous_tab_ids);
 
+                // Detect terminal window width change: Zellij resets panes back to their KDL
+                // `base_percent` on resize (deferred for inactive tabs until activation), so clear
+                // stale sync guards and bump the sync epoch to self-heal every tab cleanly.
+                if self.has_known_screen_cols() {
+                    let current_screen = self.screen_cols();
+                    if self.last_known_screen_cols != Some(current_screen) {
+                        let had_prev = self.last_known_screen_cols.is_some();
+                        self.last_known_screen_cols = Some(current_screen);
+                        if had_prev {
+                            self.width_sync_epoch = self.width_sync_epoch.saturating_add(1);
+                            self.pending_master_resize_slot = None;
+                            for slot in self.slots.values_mut() {
+                                if slot.role == SlotRole::Main {
+                                    slot.reset_sync_tracking();
+                                    slot.synced_width_epoch = 0;
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if !self.permissions_granted {
                     self.permissions_granted = true;
                     self.discover_self_location_if_needed();
@@ -3015,10 +3582,13 @@ impl ZellijSharedPlugin for VerticalTabsPlugin {
                 }
 
                 self.apply_cached_pane_manifest();
-                self.refresh_all_live_cwds();
                 self.maybe_load_persisted_state(false);
                 self.arm_cwd_poll_timer_if_needed();
-                self.persist_state_if_ready();
+                if count_changed {
+                    self.persist_state_if_ready();
+                } else {
+                    self.state_dirty = true;
+                }
 
                 if active_changed || count_changed {
                     self.ensure_active_visible_for_any_slot();
@@ -3029,9 +3599,10 @@ impl ZellijSharedPlugin for VerticalTabsPlugin {
                 let meta_changed = self.handle_pane_update(manifest);
                 let loaded = self.maybe_load_persisted_state(false);
                 if meta_changed || loaded {
-                    self.persist_state_if_ready();
+                    self.state_dirty = true;
                 }
                 if loaded {
+                    self.persist_state_if_ready();
                     self.ensure_active_visible_for_any_slot();
                     RenderResponse::All
                 } else {
@@ -3040,13 +3611,14 @@ impl ZellijSharedPlugin for VerticalTabsPlugin {
             }
             Event::CwdChanged(pane_id, cwd, _) => {
                 if self.handle_cwd_changed(pane_id, cwd) {
-                    self.persist_state_if_ready();
+                    self.state_dirty = true;
                 }
                 RenderResponse::Nothing
             }
             Event::Timer(_) => {
                 self.cwd_timer_armed = false;
-                if self.refresh_all_live_cwds() {
+                let cwd_changed = self.refresh_all_live_cwds();
+                if cwd_changed || self.state_dirty {
                     self.persist_state_if_ready();
                 }
                 self.arm_cwd_poll_timer_if_needed();
@@ -3098,8 +3670,9 @@ impl ZellijSharedPlugin for VerticalTabsPlugin {
                 self.pending_master_resize_slot = None;
                 self.record_shared_main_width(cols);
             }
-            self.maybe_fit_initial_width(slot_id, cols);
-            self.maybe_sync_slot_to_shared_width(slot_id, cols);
+            if !self.maybe_fit_initial_width(slot_id, cols) {
+                self.maybe_sync_slot_to_shared_width(slot_id, cols);
+            }
         }
 
         let compact = role == SlotRole::Slim;
@@ -3139,6 +3712,17 @@ impl ZellijSharedPlugin for VerticalTabsPlugin {
         }
 
         print!("{frame}");
+    }
+}
+
+fn host_resize_pane_with_id(strategy: ResizeStrategy, pane_id: PaneId) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        resize_pane_with_id(strategy, pane_id);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (strategy, pane_id);
     }
 }
 
@@ -3545,6 +4129,41 @@ fn is_powershell_command(command: &str) -> bool {
     matches!(command_basename_key(command).as_str(), "powershell" | "pwsh")
 }
 
+fn is_wsl_command(command: &str) -> bool {
+    command_basename_key(command) == "wsl"
+}
+
+/// Resolves the effective `(launch_args, launch_cwd)` for a newly created profile tab
+/// (`[ + New ]` or `[ v ]` dropdown), preventing Zellij from inheriting the active pane's CWD
+/// when `NewTabCwdMode::Home` (the default) is active:
+/// - PowerShell / CMD / Windows shells -> `cwd="~"` (Zellij expands `~` to Windows `%USERPROFILE%`)
+/// - WSL (`wsl.exe`) -> adds `--cd ~` (unless the user already passed `--cd`/`-e`/`--exec`/`--`)
+///   so WSL opens directly in the Linux home directory (`/home/<user>`) instead of `/mnt/c/...`.
+fn resolve_new_profile_launch(
+    command: &str,
+    args: &[String],
+    mode: &NewTabCwdMode,
+) -> (Vec<String>, Option<String>) {
+    match mode {
+        NewTabCwdMode::Home => {
+            let mut launch_args = args.to_vec();
+            if is_wsl_command(command) {
+                let has_explicit_cd_or_exec = launch_args.iter().any(|a| {
+                    matches!(a.as_str(), "--cd" | "-e" | "--exec" | "--")
+                        || a.starts_with("--cd=")
+                });
+                if !has_explicit_cd_or_exec {
+                    launch_args.push("--cd".to_string());
+                    launch_args.push("~".to_string());
+                }
+            }
+            (launch_args, Some("~".to_string()))
+        }
+        NewTabCwdMode::Inherit => (args.to_vec(), None),
+        NewTabCwdMode::Fixed(path) => (args.to_vec(), Some(path.clone())),
+    }
+}
+
 /// Injects a lightweight prompt wrapper for default PowerShell launches so `cd` (`Set-Location`)
 /// updates the Win32 process CWD (`[Environment]::CurrentDirectory`), allowing Zellij's native
 /// `get_pane_cwd` to track directory changes accurately without needing any extra permissions.
@@ -3562,10 +4181,12 @@ fn effective_launch_args(command: &str, args: &[String]) -> Vec<String> {
 
 fn strip_internal_cwd_hook_args(args: &[String]) -> Vec<String> {
     if args.iter().any(|a| a.contains(POWERSHELL_CWD_SYNC_MARKER)) {
-        Vec::new()
-    } else {
-        args.to_vec()
+        return Vec::new();
     }
+    if args.len() == 2 && args[0] == "--cd" && args[1] == "~" {
+        return Vec::new();
+    }
+    args.to_vec()
 }
 
 fn command_basename_key(cmd: &str) -> String {
@@ -3941,6 +4562,27 @@ fn snap_percent_to_steps(percent: usize) -> usize {
     }
     ((percent - BASE_SIDEBAR_PERCENT + RESIZE_STEP_PERCENT / 2) / RESIZE_STEP_PERCENT)
         .min(max_grid_steps())
+}
+
+/// Maps an observed pane column width on a known `screen_cols` to the nearest 5%-grid step.
+/// Uses unclamped proportional rounding so even narrow screens (e.g. 50 cols) distinguish steps cleanly.
+fn nearest_steps_for_cols(cols: usize, screen_cols: usize) -> usize {
+    if screen_cols == 0 {
+        return 0;
+    }
+    let max_k = max_grid_steps();
+    let mut best_k = 0usize;
+    let mut best_diff = usize::MAX;
+    for k in 0..=max_k {
+        let pct = steps_to_percent(k);
+        let expected = ((screen_cols.saturating_mul(pct) + 50) / 100).max(1);
+        let diff = expected.abs_diff(cols);
+        if diff < best_diff {
+            best_diff = diff;
+            best_k = k;
+        }
+    }
+    best_k
 }
 
 fn min_usable_steps_for_screen(screen_cols: usize) -> usize {
@@ -4731,32 +5373,33 @@ mod tests {
         plugin.slots.insert(10, main1);
         plugin.slots.insert(20, main2);
 
-        // Grow from Tab1's main slot (10) -> Tab2's main slot (20) syncs immediately
+        // Grow from Tab1's main slot (10) -> Tab2's main slot (20) syncs immediately (320 * 13% = 42)
         plugin.grow_all_main_slots(10);
         assert_eq!(plugin.width_sync_epoch, 1);
-        assert_eq!(plugin.shared_main_cols, Some(41));
-        assert_eq!(plugin.sidebar_width, 41);
+        assert_eq!(plugin.shared_main_cols, Some(42));
+        assert_eq!(plugin.sidebar_width, 42);
         assert_eq!(plugin.slots[&10].synced_width_epoch, 1);
         assert_eq!(plugin.slots[&20].synced_width_epoch, 1);
-        assert_eq!(plugin.slots[&20].cols, 41);
+        assert_eq!(plugin.slots[&20].cols, 42);
 
         // New tab template config with sidebar_width="24" must NOT overwrite user's shared width
         let mut new_tab_cfg = BTreeMap::new();
         new_tab_cfg.insert("sidebar_width".into(), "24".into());
         new_tab_cfg.insert("profile_1".into(), "PowerShell|powershell.exe".into());
         plugin.apply_configuration(new_tab_cfg);
-        assert_eq!(plugin.sidebar_width, 41);
-        assert_eq!(plugin.desired_main_cols_for_screen(), Some(41));
+        assert_eq!(plugin.sidebar_width, 42);
+        assert_eq!(plugin.desired_main_cols_for_screen(), Some(42));
 
         // Window resize changes screen_cols (320 -> 200): desired cols scales proportionally
         plugin.tabs[0].display_area_columns = 200;
         let scaled = plugin.desired_main_cols_for_screen().unwrap();
         assert!((24..=28).contains(&scaled), "unexpected scaled width: {scaled}");
 
-        // Restore 320 cols and shrink from floor (25 cols -> collapse to slim rail)
+        // Restore 320 cols: step 1 (13%) -> shrink to step 0 (8% = 26 cols), then next shrink collapses
         plugin.tabs[0].display_area_columns = 320;
-        plugin.slots.get_mut(&10).unwrap().cols = 25;
-        plugin.slots.get_mut(&20).unwrap().cols = 25;
+        assert!(!plugin.shrink_all_main_slots(10));
+        assert!(!plugin.collapsed);
+        assert_eq!(plugin.shared_resize_steps, Some(0));
         assert!(plugin.shrink_all_main_slots(10));
         assert!(plugin.collapsed);
     }
@@ -5104,5 +5747,317 @@ mod tests {
         let parsed = parse_persisted_state_kdl(&kdl);
         assert!(parsed.tabs[0].args.is_empty());
         assert_eq!(parsed.tabs[0].cwd.as_deref(), Some("C:/Windows/Temp"));
+    }
+
+    #[test]
+    fn window_resize_drift_self_heals_without_double_sending_and_skips_stale_inactive_tabs() {
+        assert_eq!(nearest_steps_for_cols(20, 250), 0);
+        assert_eq!(nearest_steps_for_cols(33, 250), 1);
+        assert_eq!(nearest_steps_for_cols(45, 250), 2);
+        assert_eq!(nearest_steps_for_cols(58, 250), 3);
+        assert_eq!(nearest_steps_for_cols(25, 110), 3);
+        assert_eq!(nearest_steps_for_cols(4, 50), 0);
+        assert_eq!(nearest_steps_for_cols(7, 50), 1);
+        assert_eq!(nearest_steps_for_cols(9, 50), 2);
+
+        let mut plugin = VerticalTabsPlugin::default();
+        plugin.ensure_initialized();
+        plugin.permissions_granted = true;
+        plugin.state_loaded = true;
+        plugin.last_known_screen_cols = Some(110);
+        plugin.shared_resize_steps = Some(3);
+        plugin.shared_main_percent = Some(23);
+
+        // Two tabs both fitted at 110 cols (23% = 25 cols)
+        let mut s1 = SlotState::new_with_base(SlotRole::Main, 8);
+        s1.cols = 25;
+        s1.current_steps = 3;
+        s1.initial_width_fitted = true;
+        let mut s2 = SlotState::new_with_base(SlotRole::Main, 8);
+        s2.cols = 25;
+        s2.current_steps = 3;
+        s2.initial_width_fitted = true;
+        plugin.slots.insert(10, s1);
+        plugin.slots.insert(20, s2);
+        plugin.slots.insert(1, SlotState::new(SlotRole::Slim));
+        plugin.slot_to_tab_id.insert(10, 100);
+        plugin.slot_to_tab_id.insert(20, 200);
+        plugin.tab_display_cols.insert(100, 110);
+        plugin.tab_display_cols.insert(200, 250);
+
+        // Window resized from 110 -> 250 while Tab 2 (id=200) is active; Tab 1 (id=100) still in 110-col space
+        let t1 = TabInfo {
+            position: 0,
+            tab_id: 100,
+            name: "T1".to_string(),
+            active: false,
+            display_area_columns: 250,
+            ..Default::default()
+        };
+        let t2 = TabInfo {
+            position: 1,
+            tab_id: 200,
+            name: "T2".to_string(),
+            active: true,
+            display_area_columns: 250,
+            ..Default::default()
+        };
+        plugin.update(Event::TabUpdate(vec![t1.clone(), t2.clone()]), Default::default());
+        assert_eq!(plugin.last_known_screen_cols, Some(250));
+        assert!(!plugin.is_slot_at_current_screen(10));
+        assert!(plugin.is_slot_at_current_screen(20));
+
+        // Zellij reset active T2 to 8% = 20 cols on resize -> dispatches full +3 batch in one jump
+        plugin.test_resize_log.clear();
+        plugin.maybe_sync_slot_to_shared_width(20, 20);
+        assert_eq!(
+            plugin.test_resize_log,
+            vec![
+                (20, Resize::Increase),
+                (20, Resize::Increase),
+                (20, Resize::Increase),
+            ]
+        );
+
+        // Duplicate render at old width (20) AND intermediate renders (33, 45) while Zellij drains
+        // the batch must NOT re-send anything (zero overshoot!)
+        plugin.test_resize_log.clear();
+        plugin.maybe_sync_slot_to_shared_width(20, 20);
+        plugin.maybe_sync_slot_to_shared_width(20, 20);
+        plugin.slots.get_mut(&20).unwrap().cols = 33;
+        plugin.maybe_sync_slot_to_shared_width(20, 33);
+        plugin.slots.get_mut(&20).unwrap().cols = 45;
+        plugin.maybe_sync_slot_to_shared_width(20, 45);
+        assert!(plugin.test_resize_log.is_empty());
+
+        // Once Zellij delivers 58 cols (23%), pending sync clears cleanly with no further resizes
+        plugin.slots.get_mut(&20).unwrap().cols = 58;
+        plugin.maybe_sync_slot_to_shared_width(20, 58);
+        assert!(plugin.test_resize_log.is_empty());
+        assert!(plugin.slots[&20].pending_sync.is_none());
+        assert_eq!(plugin.slots[&20].current_steps, 3);
+
+        // Shrinking from T2 moves T2 (250-col space) down to step 2 (18%), while skipping stale T1 (110-col space)
+        plugin.test_resize_log.clear();
+        assert!(!plugin.shrink_all_main_slots(20));
+        assert_eq!(plugin.shared_resize_steps, Some(2));
+        assert_eq!(plugin.test_resize_log, vec![(20, Resize::Decrease)]);
+        assert_eq!(plugin.slots[&10].synced_width_epoch, 0);
+
+        // Switching to T1 triggers Zellij's deferred resize to 250 cols (resetting T1 to 8% = 20 cols).
+        // T1 dispatches the full +2 batch in one jump and absorbs intermediate 33 cols without overshoot!
+        let mut t1_active = t1;
+        t1_active.active = true;
+        let mut t2_inactive = t2;
+        t2_inactive.active = false;
+        plugin.update(Event::TabUpdate(vec![t1_active, t2_inactive]), Default::default());
+        plugin.tab_display_cols.insert(100, 250);
+        plugin.test_resize_log.clear();
+        plugin.maybe_sync_slot_to_shared_width(10, 20);
+        assert_eq!(
+            plugin.test_resize_log,
+            vec![(10, Resize::Increase), (10, Resize::Increase)]
+        );
+        plugin.test_resize_log.clear();
+        plugin.slots.get_mut(&10).unwrap().cols = 33;
+        plugin.maybe_sync_slot_to_shared_width(10, 33);
+        assert!(plugin.test_resize_log.is_empty());
+        plugin.slots.get_mut(&10).unwrap().cols = 45;
+        plugin.maybe_sync_slot_to_shared_width(10, 45);
+        assert!(plugin.test_resize_log.is_empty());
+        assert!(plugin.slots[&10].pending_sync.is_none());
+        assert_eq!(plugin.slots[&10].current_steps, 2);
+    }
+
+    #[test]
+    fn settled_sync_stops_infinite_retry_when_host_clamps_pane_width() {
+        let mut plugin = VerticalTabsPlugin::default();
+        plugin.ensure_initialized();
+        plugin.permissions_granted = true;
+        plugin.state_loaded = true;
+        plugin.shared_resize_steps = Some(3);
+        plugin.shared_main_percent = Some(23);
+        plugin.tabs = vec![TabInfo {
+            position: 0,
+            tab_id: 1,
+            name: "T1".to_string(),
+            active: true,
+            display_area_columns: 200,
+            ..Default::default()
+        }];
+        let mut s1 = SlotState::new_with_base(SlotRole::Main, 8);
+        s1.cols = 36; // 18% (step 2), host clamped and cannot grow to 23%
+        s1.current_steps = 2;
+        s1.initial_width_fitted = true;
+        plugin.slots.insert(10, s1);
+
+        // First attempt sends 1 Increase
+        plugin.maybe_sync_slot_to_shared_width(10, 36);
+        assert_eq!(plugin.test_resize_log.len(), 1);
+
+        // Host keeps returning 36 cols -> waits pending_stale_limit then settles
+        for _ in 0..20 {
+            plugin.maybe_sync_slot_to_shared_width(10, 36);
+        }
+        assert_eq!(plugin.test_resize_log.len(), 1);
+        assert_eq!(plugin.slots[&10].settled_sync, Some((200, 3)));
+    }
+
+    #[test]
+    fn collapse_then_immediate_double_click_expands_in_single_batch_without_lag() {
+        let mut plugin = VerticalTabsPlugin::default();
+        plugin.ensure_initialized();
+        plugin.permissions_granted = true;
+        plugin.state_loaded = true;
+        plugin.shared_resize_steps = Some(3);
+        plugin.shared_main_percent = Some(23);
+        plugin.tabs = vec![TabInfo {
+            position: 0,
+            tab_id: 1,
+            name: "T1".to_string(),
+            active: true,
+            display_area_columns: 250,
+            ..Default::default()
+        }];
+        let mut slim = SlotState::new(SlotRole::Slim);
+        slim.rows = 30;
+        slim.cols = SLIM_SIDEBAR_WIDTH;
+        let mut main = SlotState::new_with_base(SlotRole::Main, 8);
+        main.rows = 30;
+        main.cols = 58;
+        main.current_steps = 3;
+        main.initial_width_fitted = true;
+        plugin.slots.insert(2, slim);
+        plugin.slots.insert(4, main);
+        plugin.slot_to_tab_id.insert(4, 1);
+        plugin.tab_display_cols.insert(1, 250);
+
+        // 1. Click [|<] on Main slot (row 0, col 2) -> collapses immediately
+        assert_eq!(
+            plugin.handle_mouse(4, Mouse::LeftClick(0, 2)),
+            RenderResponse::All
+        );
+        assert!(plugin.collapsed);
+
+        // 1b. A stale queued click delivered to the outgoing Main slot while collapsed is ignored
+        assert_eq!(
+            plugin.handle_mouse(4, Mouse::LeftClick(0, 2)),
+            RenderResponse::Nothing
+        );
+        assert!(plugin.collapsed);
+
+        // 2. Immediately click [>|] at the exact same coordinates: Zellij delivers Mouse::DoubleClick!
+        // Must expand immediately (zero double-click lag) and send all 3 Increase steps in one batch.
+        plugin.test_resize_log.clear();
+        assert_eq!(
+            plugin.handle_mouse(2, Mouse::DoubleClick(0, 2)),
+            RenderResponse::All
+        );
+        assert!(!plugin.collapsed);
+        assert_eq!(
+            plugin.test_resize_log,
+            vec![
+                (4, Resize::Increase),
+                (4, Resize::Increase),
+                (4, Resize::Increase),
+            ]
+        );
+
+        // 3. Intermediate renders during batch drain (20 -> 33 -> 45 -> 58) must NOT overshoot!
+        plugin.test_resize_log.clear();
+        for c in [20usize, 33, 45, 58] {
+            plugin.slots.get_mut(&4).unwrap().cols = c;
+            plugin.maybe_sync_slot_to_shared_width(4, c);
+        }
+        assert!(plugin.test_resize_log.is_empty());
+        assert!(plugin.slots[&4].pending_sync.is_none());
+        assert_eq!(plugin.slots[&4].current_steps, 3);
+
+        // 4. Rapidly tapping [+] via DoubleClick also grows immediately without skipping clicks
+        let ctrl = control_bar_layout(content_width(58), false);
+        plugin.test_resize_log.clear();
+        assert_eq!(
+            plugin.handle_mouse(4, Mouse::DoubleClick(0, ctrl.grow_start)),
+            RenderResponse::All
+        );
+        assert_eq!(plugin.shared_resize_steps, Some(4));
+        assert_eq!(plugin.test_resize_log, vec![(4, Resize::Increase)]);
+    }
+
+    #[test]
+    fn new_profile_tab_uses_default_home_cwd_and_wsl_cd_tilde() {
+        // Default mode (Home): PowerShell & CMD use cwd="~", WSL also gets --cd ~
+        let (ps_args, ps_cwd) =
+            resolve_new_profile_launch("powershell.exe", &[], &NewTabCwdMode::Home);
+        assert!(ps_args.is_empty());
+        assert_eq!(ps_cwd.as_deref(), Some("~"));
+
+        let (cmd_args, cmd_cwd) = resolve_new_profile_launch("cmd.exe", &[], &NewTabCwdMode::Home);
+        assert!(cmd_args.is_empty());
+        assert_eq!(cmd_cwd.as_deref(), Some("~"));
+
+        let (wsl_args, wsl_cwd) = resolve_new_profile_launch("wsl.exe", &[], &NewTabCwdMode::Home);
+        assert_eq!(wsl_args, vec!["--cd", "~"]);
+        assert_eq!(wsl_cwd.as_deref(), Some("~"));
+
+        let (wsl_debian_args, _) = resolve_new_profile_launch(
+            "wsl.exe",
+            &["-d".to_string(), "Debian".to_string()],
+            &NewTabCwdMode::Home,
+        );
+        assert_eq!(wsl_debian_args, vec!["-d", "Debian", "--cd", "~"]);
+
+        // Explicit --cd in custom WSL profile is preserved without duplicating --cd ~
+        let (wsl_custom_args, _) = resolve_new_profile_launch(
+            "wsl.exe",
+            &["--cd".to_string(), "/tmp".to_string()],
+            &NewTabCwdMode::Home,
+        );
+        assert_eq!(wsl_custom_args, vec!["--cd", "/tmp"]);
+
+        // Generated KDL with cwd="~" and WSL --cd ~ parses cleanly in Zellij 0.46.1
+        let cfg = BTreeMap::new();
+        let ps_kdl = build_tab_layout_with_cwd(
+            "PowerShell",
+            "powershell.exe",
+            &ps_args,
+            ps_cwd.as_deref(),
+            DEFAULT_PLUGIN_LOCATION,
+            BASE_SIDEBAR_PERCENT,
+            &cfg,
+        );
+        assert!(ps_kdl.contains("cwd=\"~\""));
+        assert!(zellij_utils::input::layout::Layout::from_kdl(&ps_kdl, None, None, None).is_ok());
+
+        let wsl_kdl = build_tab_layout_with_cwd(
+            "WSL (Ubuntu)",
+            "wsl.exe",
+            &wsl_args,
+            wsl_cwd.as_deref(),
+            DEFAULT_PLUGIN_LOCATION,
+            BASE_SIDEBAR_PERCENT,
+            &cfg,
+        );
+        assert!(wsl_kdl.contains("args \"--cd\" \"~\""));
+        assert!(zellij_utils::input::layout::Layout::from_kdl(&wsl_kdl, None, None, None).is_ok());
+
+        // Inherit and Fixed modes parse cleanly
+        assert_eq!(NewTabCwdMode::parse("inherit"), NewTabCwdMode::Inherit);
+        assert_eq!(
+            NewTabCwdMode::parse(r"C:\work\app\"),
+            NewTabCwdMode::Fixed("C:/work/app".to_string())
+        );
+        assert_eq!(
+            resolve_new_profile_launch("powershell.exe", &[], &NewTabCwdMode::Inherit),
+            (vec![], None)
+        );
+
+        // Opening a profile tab keeps LiveTabMeta clean (no symbolic "~" or "--cd ~" leaked)
+        let mut plugin = VerticalTabsPlugin::default();
+        plugin.ensure_initialized();
+        plugin.open_profile_tab(1); // WSL (Ubuntu)
+        assert_eq!(plugin.pending_launches.len(), 1);
+        assert!(plugin.pending_launches[0].meta.args.is_empty());
+        assert!(plugin.pending_launches[0].meta.cwd.is_none());
     }
 }

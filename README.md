@@ -11,7 +11,7 @@ Windows 11 上の **Zellij v0.46.1** 向けに作成した、Rust（`zellij-tile
 * **アクションバー（Windows Terminal 風 `[ + New ]` / `[ v ]`）**
   * `[ + New ]`：デフォルトプロファイル（既定: PowerShell）で新規タブを作成
   * `[ v ]`：プロファイル選択メニューを展開（既定: `PowerShell` / `WSL (Ubuntu)` / `CMD`）
-  * 新規タブ作成時も左サイドバー（通常＋スリムスロット）と現在の共有幅を自動で維持
+  * 新規タブは現在タブの作業フォルダに引きずられず各シェルの既定ホーム（PowerShell / CMD は `%USERPROFILE%`、WSL は `--cd ~`）で起動し、左サイドバー（通常＋スリムスロット）と現在の共有幅を自動で維持
 * **常時表示の垂直タブ一覧**
   * 左クリックでタブ切替、アクティブタブの `[x]` クリックでタブを閉じる
   * マウスホイールでタブ一覧のスクロール／タブ切替、オーバーフロー時は `^ +N` / `v +N` 表示＆アクティブタブ自動追従
@@ -62,6 +62,8 @@ profile_3 "CMD|cmd.exe"
 profile_4 "WSL Debian|wsl.exe|-d|Debian"
 profile_5 "PowerShell 7|pwsh.exe|-NoLogo"
 
+// 新規タブの初期作業ディレクトリ（既定: "home" / 現在タブ継承: "inherit" / 任意パス指定可）
+// new_tab_cwd "home"
 // 休止タブの自動保存・復元を無効にする場合（既定: 有効）
 // persist_tabs "false"
 // 状態保存用レイアウト名を変更する場合（既定: vertical-tabs-state）
