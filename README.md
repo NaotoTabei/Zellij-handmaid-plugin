@@ -47,34 +47,46 @@ powershell -ExecutionPolicy Bypass -File .\deploy.ps1 -Build
 
 > **別 PC で配置する際の注意**：`vertical-tabs.kdl` 内の `plugin location="file:C:/Users/.../vertical-tabs.wasm"` は環境に合わせてユーザー名部分を書き換えてください（Windows では `file:///C:/...` ではなく **`file:C:/...`** 形式が必須です。自動置換コマンドは [SETUP_FOR_AI.md](./SETUP_FOR_AI.md) に記載しています）。
 
-### 起動方法と推奨設定（作業中プロセス即復帰＋休止タブ併用）
+### 起動方法と運用パターン（2 パターンから選択）
 
 単発起動：
 ```powershell
 zellij --layout vertical-tabs
 ```
 
-#### 1. `%APPDATA%\Zellij\config\config.kdl` の推奨設定
-常時垂直タブ＋固定セッション（`main`）への自動再接続を有効にします：
-```kdl
-default_shell "powershell.exe"
-default_layout "vertical-tabs"
-session_name "main"
-attach_to_session true
-// 任意: Ctrl+q 誤爆でのセッション消失を防ぐ場合
-// on_quit "ask_detach"
-```
-編集後は `& "$env:LOCALAPPDATA\Zellij\zellij.exe" setup --check` で `[CONFIG FILE]: Well defined.` を確認してください。
+普段の運用は次の **2 パターン** から選べます（詳細・別 PC 向け自動セットアップコマンドは **[SETUP_FOR_AI.md](./SETUP_FOR_AI.md)** を参照）。
 
-#### 2. Windows デスクトップアプリ（`zellij-terminal.exe`）ショートカット設定（重要）
-Windows デスクトップ版の `zellij-terminal.exe` は引数なしで起動すると `config.kdl` の `session_name` / `attach_to_session` を無視して毎回ランダム名の新規セッションを作成します。  
-ウィンドウを `×` で閉じても実行中の `agy` や作業中プロセスそのまま復帰させるには、普段使うショートカット（スタートメニューの `Zellij.lnk` およびタスクバーにピン留めしている場合はピン留め側も）のリンク先末尾に **`-c main`** を付けてください：
-```text
-C:\Users\<ユーザー名>\AppData\Local\Zellij\zellij-terminal.exe -c main
-```
+#### パターン A：作業中プロセス丸ごと維持・即復帰（`-c main` 固定セッション運用）
+ウィンドウを `×` で閉じても `agy` などの実行中プロセスを生かしたままにし、開き直すとそのまま即復帰します（OS 再起動／完全終了後のみ `Saved` 休止タブから復帰）。
+1. `%APPDATA%\Zellij\config\config.kdl`：
+   ```kdl
+   default_shell "powershell.exe"
+   default_layout "vertical-tabs"
+   session_name "main"
+   attach_to_session true
+   // 任意: Ctrl+q 誤爆でのセッション消失を防ぐ場合
+   // on_quit "ask_detach"
+   ```
+2. Windows デスクトップアプリ（`zellij-terminal.exe`）のショートカット設定（重要）：  
+   `zellij-terminal.exe` は引数なしで起動すると `config.kdl` の `session_name` / `attach_to_session` を無視して毎回ランダム名の新規セッションを作成します。スタートメニューの `Zellij.lnk` およびタスクバーピン留めショートカットのリンク先末尾に **`-c main`** を付けてください：
+   ```text
+   C:\Users\<ユーザー名>\AppData\Local\Zellij\zellij-terminal.exe -c main
+   ```
 
-#### 3. 設定変更・プラグイン更新後の完全再起動
-デスクトップ版はウィンドウを閉じてもタスクトレイに常駐が残るため、設定や `.wasm` 更新を確実に反映する際は Zellij の外の PowerShell から実行します：
+#### パターン B：省メモリ・休止タブ（カレントディレクトリのみ）復帰（`-c main` なし）
+ウィンドウを閉じたらセッションを生かし続けず、次回起動時は初期 1 タブ＋左サイドバーの `─ Saved (N) ─` からクリックしたタブだけ元の作業フォルダで起動します。
+1. `%APPDATA%\Zellij\config\config.kdl`（`session_name` / `attach_to_session` は設定しない）：
+   ```kdl
+   default_shell "powershell.exe"
+   default_layout "vertical-tabs"
+   // 推奨: × で閉じた際に裏セッションがゾンビ蓄積してメモリ消費するのを防ぐ
+   on_force_close "quit"
+   ```
+2. ショートカット変更は不要（引数なし `zellij-terminal.exe` のまま）。
+
+#### 設定変更・プラグイン更新後の確認と完全再起動（共通）
+* 構文確認：`& "$env:LOCALAPPDATA\Zellij\zellij.exe" setup --check` で `[CONFIG FILE]: Well defined.` を確認
+* 完全再起動（デスクトップ版はウィンドウを閉じてもタスクトレイに常駐が残るため、Zellij の外の PowerShell から実行）：
 ```powershell
 & "$env:LOCALAPPDATA\Zellij\zellij.exe" delete-all-sessions --force --yes; Stop-Process -Name zellij -ErrorAction SilentlyContinue
 ```
