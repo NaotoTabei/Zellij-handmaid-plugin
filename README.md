@@ -2,6 +2,9 @@
 
 Windows 11 上の **Zellij v0.46.1** 向けに作成した、Rust（`zellij-tile = "0.46.1"` / `ZellijSharedPlugin`）製の軽量「常時表示・垂直タブ＋プロファイル選択プルダウン」プラグインです。
 
+> **別 PC への導入・AI エージェントにセットアップを任せる場合**：
+> ビルド・ユーザー固有パスの差し替え・`config.kdl` 設定・デスクトップショートカット（`-c main`）設定・完全再起動・動作確認までをまとめた **[SETUP_FOR_AI.md](./SETUP_FOR_AI.md)** を参照（または AI に読み込ませて指示）してください。
+
 ## 主な機能
 
 * **最上段コントロールバー（全タブ幅同期・サイズ調整・折りたたみ）**
@@ -42,14 +45,41 @@ powershell -ExecutionPolicy Bypass -File .\deploy.ps1 -Build
 * プラグイン：`%APPDATA%\Zellij\data\plugins\vertical-tabs.wasm`
 * レイアウト：`%APPDATA%\Zellij\config\layouts\vertical-tabs.kdl`
 
-### 起動方法
+> **別 PC で配置する際の注意**：`vertical-tabs.kdl` 内の `plugin location="file:C:/Users/.../vertical-tabs.wasm"` は環境に合わせてユーザー名部分を書き換えてください（Windows では `file:///C:/...` ではなく **`file:C:/...`** 形式が必須です。自動置換コマンドは [SETUP_FOR_AI.md](./SETUP_FOR_AI.md) に記載しています）。
+
+### 起動方法と推奨設定（作業中プロセス即復帰＋休止タブ併用）
+
+単発起動：
 ```powershell
 zellij --layout vertical-tabs
 ```
-常時デフォルトで有効にする場合は、`%APPDATA%\Zellij\config\config.kdl` に次を追記します：
+
+#### 1. `%APPDATA%\Zellij\config\config.kdl` の推奨設定
+常時垂直タブ＋固定セッション（`main`）への自動再接続を有効にします：
 ```kdl
+default_shell "powershell.exe"
 default_layout "vertical-tabs"
+session_name "main"
+attach_to_session true
+// 任意: Ctrl+q 誤爆でのセッション消失を防ぐ場合
+// on_quit "ask_detach"
 ```
+編集後は `& "$env:LOCALAPPDATA\Zellij\zellij.exe" setup --check` で `[CONFIG FILE]: Well defined.` を確認してください。
+
+#### 2. Windows デスクトップアプリ（`zellij-terminal.exe`）ショートカット設定（重要）
+Windows デスクトップ版の `zellij-terminal.exe` は引数なしで起動すると `config.kdl` の `session_name` / `attach_to_session` を無視して毎回ランダム名の新規セッションを作成します。  
+ウィンドウを `×` で閉じても実行中の `agy` や作業中プロセスそのまま復帰させるには、普段使うショートカット（スタートメニューの `Zellij.lnk` およびタスクバーにピン留めしている場合はピン留め側も）のリンク先末尾に **`-c main`** を付けてください：
+```text
+C:\Users\<ユーザー名>\AppData\Local\Zellij\zellij-terminal.exe -c main
+```
+
+#### 3. 設定変更・プラグイン更新後の完全再起動
+デスクトップ版はウィンドウを閉じてもタスクトレイに常駐が残るため、設定や `.wasm` 更新を確実に反映する際は Zellij の外の PowerShell から実行します：
+```powershell
+& "$env:LOCALAPPDATA\Zellij\zellij.exe" delete-all-sessions --force --yes; Stop-Process -Name zellij -ErrorAction SilentlyContinue
+```
+
+詳細は AI 自動導入用の完全手順書 **[SETUP_FOR_AI.md](./SETUP_FOR_AI.md)** を参照してください。
 
 ## プロファイル・オプションのカスタマイズ
 
