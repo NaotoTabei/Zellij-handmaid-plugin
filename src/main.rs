@@ -653,13 +653,21 @@ impl VerticalTabsPlugin {
             .map(|v| normalize_plugin_location(v))
             .filter(|v| !v.is_empty())
         {
-            self.plugin_location = Some(loc);
+            if is_concrete_plugin_location(&loc) || self.plugin_location.is_none() {
+                self.plugin_location = Some(loc);
+            }
         }
 
         self.default_profile_idx = resolve_default_profile_index(
             configuration.get("default_profile").map(|s| s.as_str()),
             &self.profiles,
         );
+    }
+
+    fn has_concrete_plugin_location(&self) -> bool {
+        self.plugin_location
+            .as_deref()
+            .is_some_and(is_concrete_plugin_location)
     }
 
     fn resolved_plugin_location(&self) -> String {
@@ -669,17 +677,14 @@ impl VerticalTabsPlugin {
     }
 
     fn discover_self_location_if_needed(&mut self) {
-        if self.plugin_location.is_some() {
+        if self.has_concrete_plugin_location() || !self.permissions_granted {
             return;
         }
         for &slot_id in self.slots.keys() {
             if let Some(pane_info) = host_get_pane_info(PaneId::Plugin(slot_id)) {
-                if let Some(url) = pane_info.plugin_url {
-                    let normalized = normalize_plugin_location(&url);
-                    if !normalized.is_empty() {
-                        self.plugin_location = Some(normalized);
-                        return;
-                    }
+                if let Some(loc) = extract_plugin_location_from_pane_info(&pane_info) {
+                    self.plugin_location = Some(loc);
+                    return;
                 }
             }
         }
@@ -1677,6 +1682,7 @@ impl VerticalTabsPlugin {
         }
         self.dropdown_open = false;
 
+        self.discover_self_location_if_needed();
         let plugin_location = self.resolved_plugin_location();
         let current_cols = self.active_main_width();
         // Always spawn every tab with the exact same `BASE_SIDEBAR_PERCENT` (8%) layout base so
@@ -1686,6 +1692,9 @@ impl VerticalTabsPlugin {
 
         let mut next_config = self.raw_config.clone();
         next_config.insert("role".to_string(), "main".to_string());
+        if is_concrete_plugin_location(&plugin_location) {
+            next_config.insert("plugin_location".to_string(), plugin_location.clone());
+        }
         next_config.insert("sidebar_width".to_string(), current_cols.to_string());
         next_config.insert(
             "base_percent".to_string(),
@@ -2145,6 +2154,12 @@ impl VerticalTabsPlugin {
                 if pane.is_plugin {
                     if !pane.exited {
                         self.slot_to_tab_id.insert(pane.id, tab.tab_id);
+                        if !self.has_concrete_plugin_location() && self.slots.contains_key(&pane.id)
+                        {
+                            if let Some(loc) = extract_plugin_location_from_pane_info(pane) {
+                                self.plugin_location = Some(loc);
+                            }
+                        }
                     }
                     continue;
                 }
@@ -3936,6 +3951,27 @@ fn normalize_plugin_location(raw: &str) -> String {
         return format!("file:{slashes}");
     }
     trimmed.to_string()
+}
+
+fn is_concrete_plugin_location(loc: &str) -> bool {
+    !loc.is_empty() && !loc.starts_with("file:~")
+}
+
+fn extract_plugin_location_from_pane_info(pane: &PaneInfo) -> Option<String> {
+    if let Some(url) = pane.plugin_url.as_deref() {
+        let norm = normalize_plugin_location(url);
+        if is_concrete_plugin_location(&norm) {
+            return Some(norm);
+        }
+    }
+    let title = pane.title.trim();
+    if title.starts_with("file:") && title.to_ascii_lowercase().ends_with(".wasm") {
+        let norm = normalize_plugin_location(title);
+        if is_concrete_plugin_location(&norm) {
+            return Some(norm);
+        }
+    }
+    None
 }
 
 fn is_windows_drive_path(path: &str) -> bool {
@@ -6081,5 +6117,59 @@ mod tests {
         assert_eq!(plugin.pending_launches.len(), 1);
         assert!(plugin.pending_launches[0].meta.args.is_empty());
         assert!(plugin.pending_launches[0].meta.cwd.is_none());
+    }
+
+    #[test]
+    fn plugin_location_upgrades_from_tilde_fallback_via_pane_manifest() {
+        let mut plugin = VerticalTabsPlugin::default();
+        let mut cfg = BTreeMap::new();
+        cfg.insert("role".to_string(), "main".to_string());
+        cfg.insert(
+            "plugin_location".to_string(),
+            DEFAULT_PLUGIN_LOCATION.to_string(),
+        );
+        plugin.apply_configuration(cfg.clone());
+        assert!(!plugin.has_concrete_plugin_location());
+        assert_eq!(plugin.resolved_plugin_location(), DEFAULT_PLUGIN_LOCATION);
+
+        // PaneUpdate carrying our own plugin slot's concrete Windows path (even with mixed slashes)
+        // upgrades plugin_location to the normalized forward-slash concrete path without extra IPC.
+        plugin.slots.insert(4, SlotState::new(SlotRole::Main));
+        plugin.tabs = vec![make_tab(0, 1, "PowerShell", true)];
+        let mut pane = PaneInfo::default();
+        pane.id = 4;
+        pane.is_plugin = true;
+        pane.plugin_url = Some(
+            r"file:C:\Users\alice/AppData/Roaming/Zellij/data/plugins/vertical-tabs.wasm"
+                .to_string(),
+        );
+        let mut panes = std::collections::HashMap::new();
+        panes.insert(0, vec![pane]);
+        plugin.last_pane_manifest = Some(PaneManifest { panes });
+        plugin.apply_cached_pane_manifest();
+
+        assert!(plugin.has_concrete_plugin_location());
+        assert_eq!(
+            plugin.resolved_plugin_location(),
+            "file:C:/Users/alice/AppData/Roaming/Zellij/data/plugins/vertical-tabs.wasm"
+        );
+
+        // Subsequent config with tilde fallback must NOT clobber the concrete resolved path
+        plugin.apply_configuration(cfg);
+        assert_eq!(
+            plugin.resolved_plugin_location(),
+            "file:C:/Users/alice/AppData/Roaming/Zellij/data/plugins/vertical-tabs.wasm"
+        );
+
+        // Title fallback also works when plugin_url is None
+        let mut p2 = PaneInfo::default();
+        p2.id = 4;
+        p2.is_plugin = true;
+        p2.title =
+            r"file:D:\Custom\Zellij\data\plugins\vertical-tabs.wasm".to_string();
+        assert_eq!(
+            extract_plugin_location_from_pane_info(&p2).as_deref(),
+            Some("file:D:/Custom/Zellij/data/plugins/vertical-tabs.wasm")
+        );
     }
 }

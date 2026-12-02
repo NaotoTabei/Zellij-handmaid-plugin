@@ -15,6 +15,7 @@ layout {
             pane size="8%" borderless=true {
                 plugin location="file:~/AppData/Roaming/Zellij/data/plugins/vertical-tabs.wasm" {
                     role "main"
+                    plugin_location "file:~/AppData/Roaming/Zellij/data/plugins/vertical-tabs.wasm"
                     sidebar_width "24"
                     wheel_mode "auto"
                     // Profile format: "Display Name|command" or "Display Name|command|arg1|arg2"
