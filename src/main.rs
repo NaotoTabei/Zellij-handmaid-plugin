@@ -25,7 +25,7 @@ const MAX_PENDING_SYNC_STALE_RENDERS: u8 = 12;
 const MAX_DRIFT_SYNC_ATTEMPTS: u8 = 2;
 
 const DEFAULT_PLUGIN_LOCATION: &str =
-    "file:C:/Users/pjwqd/AppData/Roaming/Zellij/data/plugins/vertical-tabs.wasm";
+    "file:~/AppData/Roaming/Zellij/data/plugins/vertical-tabs.wasm";
 const DEFAULT_ELLIPSIS: &str = "…";
 const DEFAULT_STATE_LAYOUT_NAME: &str = "vertical-tabs-state";
 const MAX_SAVED_TABS: usize = 64;
@@ -3930,7 +3930,7 @@ fn normalize_plugin_location(raw: &str) -> String {
     if let Some(rest) = trimmed.strip_prefix("file:") {
         let slashes = rest.replace('\\', "/");
         let without_leading = slashes.trim_start_matches('/');
-        if is_windows_drive_path(without_leading) {
+        if is_windows_drive_path(without_leading) || without_leading.starts_with('~') {
             return format!("file:{without_leading}");
         }
         return format!("file:{slashes}");
@@ -5059,22 +5059,44 @@ mod tests {
     #[test]
     fn normalize_windows_plugin_location_parses_cleanly_in_zellij() {
         let inputs = [
-            r"file:C:\Users\pjwqd\AppData\Roaming\Zellij\data\plugins\vertical-tabs.wasm",
-            "file:/C:/Users/pjwqd/AppData/Roaming/Zellij/data/plugins/vertical-tabs.wasm",
-            "file:///C:/Users/pjwqd/AppData/Roaming/Zellij/data/plugins/vertical-tabs.wasm",
-            "file:C:/Users/pjwqd/AppData/Roaming/Zellij/data/plugins/vertical-tabs.wasm",
+            r"file:C:\Users\alice\AppData\Roaming\Zellij\data\plugins\vertical-tabs.wasm",
+            "file:/C:/Users/alice/AppData/Roaming/Zellij/data/plugins/vertical-tabs.wasm",
+            "file:///C:/Users/alice/AppData/Roaming/Zellij/data/plugins/vertical-tabs.wasm",
+            "file:C:/Users/alice/AppData/Roaming/Zellij/data/plugins/vertical-tabs.wasm",
         ];
         for raw in inputs {
             let norm = normalize_plugin_location(raw);
             assert_eq!(
                 norm,
-                "file:C:/Users/pjwqd/AppData/Roaming/Zellij/data/plugins/vertical-tabs.wasm"
+                "file:C:/Users/alice/AppData/Roaming/Zellij/data/plugins/vertical-tabs.wasm"
             );
             let parsed = RunPluginLocation::parse(&norm, None).expect("must parse in Zellij");
             match parsed {
                 RunPluginLocation::File(path) => {
                     assert!(!path.to_string_lossy().starts_with('/'));
                     assert!(path.to_string_lossy().starts_with("C:"));
+                }
+                other => panic!("expected File location, got {:?}", other),
+            }
+        }
+
+        // Tilde-based portable default plugin location must also expand cleanly in Zellij
+        for raw in [
+            DEFAULT_PLUGIN_LOCATION,
+            r"file:~\AppData\Roaming\Zellij\data\plugins\vertical-tabs.wasm",
+            "file:/~/AppData/Roaming/Zellij/data/plugins/vertical-tabs.wasm",
+        ] {
+            let norm = normalize_plugin_location(raw);
+            assert_eq!(norm, DEFAULT_PLUGIN_LOCATION);
+            let parsed = RunPluginLocation::parse(&norm, None).expect("tilde location must parse");
+            match parsed {
+                RunPluginLocation::File(path) => {
+                    let s = path.to_string_lossy().replace('\\', "/");
+                    assert!(
+                        !s.starts_with('~'),
+                        "shellexpand must expand leading tilde: {s}"
+                    );
+                    assert!(s.ends_with("/AppData/Roaming/Zellij/data/plugins/vertical-tabs.wasm"));
                 }
                 other => panic!("expected File location, got {:?}", other),
             }
@@ -5412,7 +5434,7 @@ mod tests {
             normalize_cwd_path(r"\\?\UNC\server\share\dir\"),
             "//server/share/dir"
         );
-        assert_eq!(normalize_cwd_path(r"C:\Users\pjwqd"), "C:/Users/pjwqd");
+        assert_eq!(normalize_cwd_path(r"C:\Users\alice"), "C:/Users/alice");
         assert_eq!(normalize_cwd_path("  "), "");
     }
 
@@ -5433,7 +5455,7 @@ mod tests {
                     name: "WSL (Ubuntu)".to_string(),
                     command: "wsl.exe".to_string(),
                     args: vec!["-d".to_string(), "Ubuntu".to_string()],
-                    cwd: Some("C:/Users/pjwqd".to_string()),
+                    cwd: Some("C:/Users/alice".to_string()),
                 },
                 SavedTab {
                     name: "CMD".to_string(),
@@ -5517,12 +5539,12 @@ mod tests {
             LiveTabMeta {
                 command: "powershell.exe".to_string(),
                 args: vec![],
-                cwd: Some("C:/Users/pjwqd".to_string()),
+                cwd: Some("C:/Users/alice".to_string()),
             },
         );
 
         // Saved state has:
-        // 1) Same PowerShell in C:/Users/pjwqd -> deduplicated against startup live tab
+        // 1) Same PowerShell in C:/Users/alice -> deduplicated against startup live tab
         // 2) PowerShell in a DIFFERENT cwd C:/work/app -> preserved as dormant tab
         // 3) WSL tab -> preserved as dormant tab
         let saved = PersistedState {
@@ -5534,7 +5556,7 @@ mod tests {
                     name: "PowerShell".to_string(),
                     command: "powershell.exe".to_string(),
                     args: vec![],
-                    cwd: Some("C:/Users/pjwqd".to_string()),
+                    cwd: Some("C:/Users/alice".to_string()),
                 },
                 SavedTab {
                     name: "開発環境".to_string(),
@@ -5546,7 +5568,7 @@ mod tests {
                     name: "WSL (Ubuntu)".to_string(),
                     command: "wsl.exe".to_string(),
                     args: vec![],
-                    cwd: Some("C:/Users/pjwqd".to_string()),
+                    cwd: Some("C:/Users/alice".to_string()),
                 },
             ],
         };

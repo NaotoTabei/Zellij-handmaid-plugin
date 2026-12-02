@@ -38,7 +38,14 @@ New-Item -ItemType Directory -Path $pluginDir -Force | Out-Null
 New-Item -ItemType Directory -Path $layoutDir -Force | Out-Null
 
 Copy-Item -LiteralPath $wasmSource -Destination $wasmDest -Force
-Copy-Item -LiteralPath $layoutSource -Destination $layoutDest -Force
+$resolvedPluginLoc = "file:" + ($wasmDest -replace '\\', '/')
+$layoutText = Get-Content -LiteralPath $layoutSource -Raw -Encoding UTF8
+$updatedLayout = [regex]::Replace(
+    $layoutText,
+    'file:[^"]+vertical-tabs\.wasm',
+    [System.Text.RegularExpressions.MatchEvaluator]{ param($m) $resolvedPluginLoc }
+)
+[System.IO.File]::WriteAllText($layoutDest, $updatedLayout, [System.Text.UTF8Encoding]::new($false))
 
 $wasmSizeKb = [Math]::Round((Get-Item -LiteralPath $wasmDest).Length / 1KB, 1)
 Write-Host "[OK] Deployed plugin : $wasmDest ($wasmSizeKb KB)"

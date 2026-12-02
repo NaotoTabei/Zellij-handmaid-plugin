@@ -29,15 +29,21 @@
 
 ---
 
-## 1. 前提環境の確認（共通）
+## 1. 前提環境の確認と Rust のインストール（共通）
 
 対象環境：**Windows 11 / Zellij v0.46.1**
 
-以下を PowerShell で確認する（不足していれば導入する）：
+> **重要：Rust のインストールが必須**  
+> 本リポジトリにはビルド済み `.wasm` バイナリを同梱していないため、この PC 上でソースから WASM へビルドするにあたり **Rust ツールチェーン（`rustup` / `rustc` / `cargo`）および `wasm32-wasip1` ターゲットのインストールが必須** となる。
+
+以下を PowerShell で確認する：
 
 ```powershell
-# 1. Zellij 本体バージョン確認（v0.46.1 推奨。Cargo.toml の zellij-tile = "0.46.1" と一致）
-& "$env:LOCALAPPDATA\Zellij\zellij.exe" --version
+# 1. zellij.exe の場所を自動解決（PATH または既定の %LOCALAPPDATA%\Zellij）＆バージョン確認
+$zellijExe = (Get-Command zellij -ErrorAction SilentlyContinue).Source
+if (-not $zellijExe) { $zellijExe = "$env:LOCALAPPDATA\Zellij\zellij.exe" }
+if (-not (Test-Path -LiteralPath $zellijExe)) { throw "zellij.exe not found. Please install Zellij v0.46.1." }
+& $zellijExe --version
 
 # 2. Rust / Cargo および wasm32-wasip1 ターゲット確認
 rustc --version
@@ -45,13 +51,29 @@ cargo --version
 rustup target list --installed | Select-String "wasm32-wasip1"
 ```
 
-`wasm32-wasip1` が未導入の場合は追加する：
+### Rust が未インストールの場合の導入手順（Windows）
+`rustc` / `cargo` / `rustup` が見つからない場合は、先に Rust をインストールする：
+
+```powershell
+# winget で rustup を導入（winget が使えない場合は https://rustup.rs/ から rustup-init.exe を実行）
+winget install -e --id Rustlang.Rustup
+
+# 導入直後に現在の PowerShell へ PATH を通す（または PowerShell を開き直す）
+$env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+
+# WASM ビルド用ターゲットを追加（必須）
+rustup target add wasm32-wasip1
+```
+
+Rust は導入済みで `wasm32-wasip1` だけ未導入の場合は次のみ実行する：
 
 ```powershell
 rustup target add wasm32-wasip1
 ```
 
-> **注意**：`zellij.exe` のインストール先が異なる場合は、`Get-Command zellij` や実際の配置パスを確認して以降の手順のパスを読み替えること。
+> **補足**：
+> * 以降の手順で使う `& $zellijExe` は上記の解決済みパス（通常 `%LOCALAPPDATA%\Zellij\zellij.exe` または PATH 上の `zellij.exe`）を指す。`Cargo.toml` の `zellij-tile` バージョン（`0.46.1`）と Zellij 本体のバージョンが一致していること。
+> * `cargo test`（Windows ホスト側ユニットテスト）の実行には MSVC リンカ（Visual Studio Build Tools の「C++ によるデスクトップ開発」）が必要な場合がある。リンカ未導入でも `cargo build --release --target wasm32-wasip1`（プラグイン本体のビルド）自体は `wasm32-wasip1` ターゲットのみで実行可能。
 
 ---
 
@@ -73,37 +95,15 @@ powershell -ExecutionPolicy Bypass -File .\deploy.ps1 -Build
 
 ---
 
-## 3. 【最重要】レイアウト内のユーザー固有パスをこの PC 用に差し替える（共通）
+## 3. レイアウトのプラグインパス仕様（`deploy.ps1` が自動解決するため手動書き換え不要）
 
-リポジトリ内の `vertical-tabs.kdl` には開発環境時のパス（`C:/Users/pjwqd/...`）が記載されている。  
-**別 PC（Windows ユーザー名が異なる環境）では、配置先の `vertical-tabs.kdl` のプラグインパスを必ずその PC の実パスへ書き換えること。**
+リポジトリ内の `vertical-tabs.kdl` には個人固有パスを含めず、汎用表記の `file:~/AppData/Roaming/Zellij/data/plugins/vertical-tabs.wasm` を記載している。  
+**Step 2 の `deploy.ps1` 実行時に、配置先（`%APPDATA%\Zellij\config\layouts\vertical-tabs.kdl`）のプラグインパスはその PC の実パス（スラッシュ統一の `file:C:/...` 形式）へ自動展開される** ため、別 PC でも手動のパス書き換えは不要。
 
-### パス記法の絶対ルール（Zellij 0.46.1 Windows 仕様）
-* **必ず `file:C:/Users/<ユーザー名>/AppData/Roaming/Zellij/data/plugins/vertical-tabs.wasm` の形式にすること**
-  * 区切りはバックスラッシュ `\` ではなくスラッシュ `/`
-  * `file:` の直後に `/` を重ねない（**`file:///C:/...` や `file:/C:/...` は NG** — `zellij-utils 0.46.1` の `RunPluginLocation::parse` が先頭 `/` を残してしまい Windows で読み込み失敗する）
-
-### PowerShell での自動書き換えコマンド（推奨）
-
-```powershell
-$layoutPath = "$env:APPDATA\Zellij\config\layouts\vertical-tabs.kdl"
-$pluginLoc  = "file:" + ("$env:APPDATA\Zellij\data\plugins\vertical-tabs.wasm" -replace '\\', '/')
-
-$content = Get-Content -LiteralPath $layoutPath -Raw -Encoding UTF8
-$updated = [regex]::Replace(
-    $content,
-    'file:[^"]+vertical-tabs\.wasm',
-    [System.Text.RegularExpressions.MatchEvaluator]{ param($m) $pluginLoc }
-)
-[System.IO.File]::WriteAllText($layoutPath, $updated, [System.Text.UTF8Encoding]::new($false))
-
-# 置換結果を確認（role "slim" と role "main" の 2 箇所が現在のユーザー名になっていること）
-Select-String -LiteralPath $layoutPath -Pattern 'vertical-tabs\.wasm'
-```
-
-> **補足**：
-> * もしリポジトリ側の `vertical-tabs.kdl` や `src/main.rs` 内のフォールバック定数 `DEFAULT_PLUGIN_LOCATION` もこの PC 用に合わせておく場合は、`src/main.rs` 変更後に再度 `deploy.ps1 -Build` を実行する（ただし配置先 `vertical-tabs.kdl` の `plugin location="..."` が正しければ実行時は `get_pane_info().plugin_url` から自動取得されるため、通常は配置先 `vertical-tabs.kdl` の書き換えのみで動作する）。
-> * プロファイル（`profile_1`, `profile_2`, ...）やオプションをカスタマイズしたい場合は、配置先の `vertical-tabs.kdl` 内 `role "main"` ブロックを編集する（セクション 8 参照）。
+### 補足（Zellij 0.46.1 Windows パス仕様）
+* `deploy.ps1` を使わず手動で配置先 `vertical-tabs.kdl` を編集する場合、必ず **`file:C:/...` 形式**（スラッシュ `/`、`file:` 直後に `/` を重ねない）にすること（`file:///C:/...` は先頭 `/` が残り失敗、また未展開の `file:~/...` は Windows でバックスラッシュ混在展開になり権限キャッシュ・共有プラグイン同一性がズレるため `deploy.ps1` 経由の自動展開を推奨）。
+* 既定以外のフォルダへ配置したい場合は `deploy.ps1 -Build -ZellijRoot "D:\custom\Zellij"` を実行すれば同様に自動展開される。
+* プロファイル（`profile_1`, `profile_2`, ...）やオプションをカスタマイズしたい場合は、配置先の `vertical-tabs.kdl` 内 `role "main"` ブロックを編集する（セクション 8 参照）。
 
 ---
 
@@ -269,7 +269,7 @@ Zellij 起動後、以下を順に確認する：
 `%APPDATA%\Zellij\config\layouts\vertical-tabs.kdl` 内の `role "main"` プラグインブロックで以下を調整できる：
 
 ```kdl
-plugin location="file:C:/Users/<ユーザー名>/AppData/Roaming/Zellij/data/plugins/vertical-tabs.wasm" {
+plugin location="file:~/AppData/Roaming/Zellij/data/plugins/vertical-tabs.wasm" {
     role "main"
     sidebar_width "24"
     wheel_mode "auto"

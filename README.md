@@ -28,7 +28,9 @@ Windows 11 上の **Zellij v0.46.1** 向けに作成した、Rust（`zellij-tile
 ## ビルドと配置
 
 ### 必要環境
-* Rust ツールチェーン + `wasm32-wasip1` ターゲット（`rustup target add wasm32-wasip1`）
+* **Rust ツールチェーン（インストール必須）**＋ `wasm32-wasip1` ターゲット
+  * ※ 本リポジトリにはビルド済み `.wasm` バイナリを含めていないため、別 PC で導入する場合は **Rust（`rustup`）のインストールが必要** です。
+  * 未導入の場合（Windows）：`winget install -e --id Rustlang.Rustup`（または https://rustup.rs/ から導入）→ ターミナル再起動後に `rustup target add wasm32-wasip1`
 * Zellij v0.46.1（Windows 11）
 
 ### ビルド＆デプロイ
@@ -45,7 +47,7 @@ powershell -ExecutionPolicy Bypass -File .\deploy.ps1 -Build
 * プラグイン：`%APPDATA%\Zellij\data\plugins\vertical-tabs.wasm`
 * レイアウト：`%APPDATA%\Zellij\config\layouts\vertical-tabs.kdl`
 
-> **別 PC で配置する際の注意**：`vertical-tabs.kdl` 内の `plugin location="file:C:/Users/.../vertical-tabs.wasm"` は環境に合わせてユーザー名部分を書き換えてください（Windows では `file:///C:/...` ではなく **`file:C:/...`** 形式が必須です。自動置換コマンドは [SETUP_FOR_AI.md](./SETUP_FOR_AI.md) に記載しています）。
+> **別 PC での動作**：リポジトリ内の `vertical-tabs.kdl` には個人パスを含めず `file:~/AppData/Roaming/...` を記載しており、`deploy.ps1` 実行時にその PC の `%APPDATA%`（または `-ZellijRoot` 指定先）へ自動でスラッシュ統一パス（`file:C:/...`）を展開して配置します。どの PC でも手動のパス書き換えは不要です。
 
 ### 起動方法と運用パターン（2 パターンから選択）
 

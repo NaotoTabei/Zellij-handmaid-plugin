@@ -1,5 +1,5 @@
 // Zellij layout with always-visible vertical tab sidebar, slim collapse rail & profile dropdown
-// Deploy to: C:\Users\pjwqd\AppData\Roaming\Zellij\config\layouts\vertical-tabs.kdl
+// Deploy to: %APPDATA%\Zellij\config\layouts\vertical-tabs.kdl
 // Launch:    zellij --layout vertical-tabs
 
 layout {
@@ -7,13 +7,13 @@ layout {
         pane split_direction="vertical" {
             // Slim 7-column rail (collapsed to 0 cols while the main sidebar is expanded)
             pane size=7 borderless=true {
-                plugin location="file:C:/Users/pjwqd/AppData/Roaming/Zellij/data/plugins/vertical-tabs.wasm" {
+                plugin location="file:~/AppData/Roaming/Zellij/data/plugins/vertical-tabs.wasm" {
                     role "slim"
                 }
             }
             // Main resizable vertical tab sidebar (~24 cols initial, expandable by drag or [-]/[+])
             pane size="8%" borderless=true {
-                plugin location="file:C:/Users/pjwqd/AppData/Roaming/Zellij/data/plugins/vertical-tabs.wasm" {
+                plugin location="file:~/AppData/Roaming/Zellij/data/plugins/vertical-tabs.wasm" {
                     role "main"
                     sidebar_width "24"
                     wheel_mode "auto"
