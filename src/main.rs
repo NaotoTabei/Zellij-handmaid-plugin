@@ -288,6 +288,16 @@ struct RenderPlan {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct TabDragState {
+    is_slim: bool,
+    source_tab_id: usize,
+    source_position: usize,
+    target_position: usize,
+    dragged: bool,
+    pending_switch_tab_position: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct TabWindow {
     scroll_offset: usize,
     visible_count: usize,
@@ -324,10 +334,11 @@ struct VerticalTabsPlugin {
     tab_display_cols: BTreeMap<usize, usize>,
     #[cfg(test)]
     test_resize_log: Vec<(SlotId, Resize)>,
-
     permissions_granted: bool,
     last_active_tab_id: Option<usize>,
     renaming: Option<RenameState>,
+    tab_order: Vec<usize>,
+    tab_drag: Option<TabDragState>,
 
     // Dormant tab persistence (Way B-2: browser-style suspended tabs, click to wake)
     persist_disabled: bool,
@@ -2387,6 +2398,7 @@ impl VerticalTabsPlugin {
 
         match mouse {
             Mouse::Hover(line, col) => {
+                let cancelled_drag = self.tab_drag.take().is_some_and(|d| d.dragged);
                 let mut changed = false;
                 if let Some(slot) = self.slots.get_mut(&slot_id) {
                     let next_hover = if line >= 0 {
@@ -2399,13 +2411,16 @@ impl VerticalTabsPlugin {
                         changed = true;
                     }
                 }
-                if changed {
+                if cancelled_drag {
+                    RenderResponse::All
+                } else if changed {
                     RenderResponse::Slots(vec![slot_id])
                 } else {
                     RenderResponse::Nothing
                 }
             }
             Mouse::LeftClick(line, col) => {
+                self.tab_drag = None;
                 if line < 0 {
                     return RenderResponse::Nothing;
                 }
@@ -2486,8 +2501,24 @@ impl VerticalTabsPlugin {
                             && col < close_end_col
                         {
                             self.close_tab(&tab);
+                        } else if !was_open && self.tabs.len() > 1 {
+                            // Defer tab switch until Release when multiple tabs exist so dragging
+                            // an inactive tab does not immediately switch tabs and break Zellij's
+                            // mouse hold stream mid-drag.
+                            self.tab_drag = Some(TabDragState {
+                                is_slim,
+                                source_tab_id: tab.tab_id,
+                                source_position: tab_idx,
+                                target_position: tab_idx,
+                                dragged: false,
+                                pending_switch_tab_position: if tab.active {
+                                    None
+                                } else {
+                                    Some(tab.position)
+                                },
+                            });
                         } else {
-                            switch_tab_to((tab.position + 1) as u32);
+                            host_switch_tab_to((tab.position + 1) as u32);
                         }
                         RenderResponse::All
                     }
@@ -2526,7 +2557,55 @@ impl VerticalTabsPlugin {
                     }
                 }
             }
+            Mouse::Hold(line, _col) => {
+                let Some(mut drag) = self.tab_drag.clone() else {
+                    return RenderResponse::Nothing;
+                };
+                if drag.is_slim != is_slim || self.renaming.is_some() || self.dropdown_open {
+                    return RenderResponse::Nothing;
+                }
+                let Some(next_target) = self.resolve_drag_target_position(&plan, line, true) else {
+                    return RenderResponse::Nothing;
+                };
+                let prev_dragged = drag.dragged;
+                let prev_target = drag.target_position;
+                drag.target_position = next_target;
+                if next_target != drag.source_position {
+                    drag.dragged = true;
+                    drag.pending_switch_tab_position = None;
+                }
+                let changed =
+                    prev_dragged != drag.dragged || (drag.dragged && prev_target != next_target);
+                self.tab_drag = Some(drag);
+                if changed {
+                    RenderResponse::All
+                } else {
+                    RenderResponse::Nothing
+                }
+            }
+            Mouse::Release(line, _col) => {
+                let Some(drag) = self.tab_drag.take() else {
+                    return RenderResponse::Nothing;
+                };
+                if drag.is_slim != is_slim {
+                    return RenderResponse::Nothing;
+                }
+                if !drag.dragged {
+                    if let Some(pos) = drag.pending_switch_tab_position {
+                        host_switch_tab_to((pos + 1) as u32);
+                    }
+                    return RenderResponse::Nothing;
+                }
+                let final_target = self
+                    .resolve_drag_target_position(&plan, line, false)
+                    .unwrap_or(drag.target_position);
+                if final_target != drag.source_position {
+                    self.move_tab_to_position(drag.source_tab_id, final_target);
+                }
+                RenderResponse::All
+            }
             Mouse::DoubleClick(line, col) => {
+                self.tab_drag = None;
                 if line < 0 {
                     return RenderResponse::Nothing;
                 }
@@ -2576,6 +2655,7 @@ impl VerticalTabsPlugin {
                 }
             }
             Mouse::RightClick(line, col) => {
+                self.tab_drag = None;
                 if line < 0 || is_slim {
                     return RenderResponse::Nothing;
                 }
@@ -2586,6 +2666,7 @@ impl VerticalTabsPlugin {
                 }
             }
             Mouse::ScrollUp(_) => {
+                self.tab_drag = None;
                 if self.dropdown_open || self.renaming.is_some() {
                     return RenderResponse::Nothing;
                 }
@@ -2602,13 +2683,23 @@ impl VerticalTabsPlugin {
                         RenderResponse::Nothing
                     }
                 } else if self.wheel_mode != WheelMode::Scroll && self.tabs.len() > 1 {
-                    go_to_previous_tab();
+                    if let Some(active_idx) = self.active_tab_index() {
+                        let prev_idx = if active_idx == 0 {
+                            self.tabs.len() - 1
+                        } else {
+                            active_idx - 1
+                        };
+                        if let Some(target) = self.tabs.get(prev_idx) {
+                            host_switch_tab_to((target.position + 1) as u32);
+                        }
+                    }
                     RenderResponse::Nothing
                 } else {
                     RenderResponse::Nothing
                 }
             }
             Mouse::ScrollDown(_) => {
+                self.tab_drag = None;
                 if self.dropdown_open || self.renaming.is_some() {
                     return RenderResponse::Nothing;
                 }
@@ -2629,7 +2720,12 @@ impl VerticalTabsPlugin {
                         RenderResponse::Nothing
                     }
                 } else if self.wheel_mode != WheelMode::Scroll && self.tabs.len() > 1 {
-                    go_to_next_tab();
+                    if let Some(active_idx) = self.active_tab_index() {
+                        let next_idx = (active_idx + 1) % self.tabs.len();
+                        if let Some(target) = self.tabs.get(next_idx) {
+                            host_switch_tab_to((target.position + 1) as u32);
+                        }
+                    }
                     RenderResponse::Nothing
                 } else {
                     RenderResponse::Nothing
@@ -2637,6 +2733,111 @@ impl VerticalTabsPlugin {
             }
             _ => RenderResponse::Nothing,
         }
+    }
+
+    fn sync_tabs_with_custom_order(&mut self, mut tab_info: Vec<TabInfo>) {
+        tab_info.sort_by_key(|t| t.position);
+        if tab_info.iter().any(|t| t.tab_id == 0) {
+            self.tabs = tab_info;
+            self.tab_order.clear();
+            return;
+        }
+        let live_ids: BTreeSet<usize> = tab_info.iter().map(|t| t.tab_id).collect();
+        self.tab_order.retain(|id| live_ids.contains(id));
+        for tab in &tab_info {
+            if !self.tab_order.contains(&tab.tab_id) {
+                self.tab_order.push(tab.tab_id);
+            }
+        }
+        let mut by_id: BTreeMap<usize, TabInfo> =
+            tab_info.into_iter().map(|t| (t.tab_id, t)).collect();
+        let mut ordered = Vec::with_capacity(self.tab_order.len());
+        for &id in &self.tab_order {
+            if let Some(tab) = by_id.remove(&id) {
+                ordered.push(tab);
+            }
+        }
+        self.tabs = ordered;
+    }
+
+    fn resolve_drag_target_position(
+        &mut self,
+        plan: &RenderPlan,
+        line: isize,
+        allow_scroll: bool,
+    ) -> Option<usize> {
+        if self.tabs.is_empty() {
+            return None;
+        }
+        let max_idx = self.tabs.len().saturating_sub(1);
+        if line < 0 {
+            return Some(0);
+        }
+        let row = line as usize;
+        match plan.rows.get(row) {
+            Some(RowKind::TabItem { tab_idx, .. }) => Some((*tab_idx).min(max_idx)),
+            Some(RowKind::OverflowUp { .. }) => {
+                if allow_scroll {
+                    self.scroll_offset = self.scroll_offset.saturating_sub(1);
+                }
+                plan.rows
+                    .iter()
+                    .find_map(|k| match k {
+                        RowKind::TabItem { tab_idx, .. } => Some((*tab_idx).min(max_idx)),
+                        _ => None,
+                    })
+                    .or(Some(0))
+            }
+            Some(RowKind::OverflowDown { .. }) => {
+                if allow_scroll {
+                    self.scroll_offset = clamp_scroll_offset(
+                        self.list_entry_count(),
+                        plan.list_rows,
+                        self.scroll_offset.saturating_add(1),
+                    );
+                }
+                plan.rows
+                    .iter()
+                    .rev()
+                    .find_map(|k| match k {
+                        RowKind::TabItem { tab_idx, .. } => Some((*tab_idx).min(max_idx)),
+                        _ => None,
+                    })
+                    .or(Some(max_idx))
+            }
+            Some(
+                RowKind::ControlBar(_)
+                | RowKind::ActionBar { .. }
+                | RowKind::Separator
+                | RowKind::ProfileItem { .. },
+            ) => Some(0),
+            Some(
+                RowKind::DormantHeader { .. }
+                | RowKind::DormantTabItem { .. }
+                | RowKind::Hint
+                | RowKind::Empty,
+            )
+            | None => Some(max_idx),
+        }
+    }
+
+    fn move_tab_to_position(&mut self, tab_id: usize, target_idx: usize) -> bool {
+        if self.tabs.len() <= 1 || target_idx >= self.tabs.len() {
+            return false;
+        }
+        let Some(from_idx) = self.tabs.iter().position(|t| t.tab_id == tab_id) else {
+            return false;
+        };
+        if from_idx == target_idx {
+            return false;
+        }
+        let tab = self.tabs.remove(from_idx);
+        self.tabs.insert(target_idx, tab);
+        if self.tabs.iter().all(|t| t.tab_id > 0) {
+            self.tab_order = self.tabs.iter().map(|t| t.tab_id).collect();
+        }
+        self.state_dirty = true;
+        true
     }
 
     fn try_start_rename_at(
@@ -3137,7 +3338,16 @@ impl VerticalTabsPlugin {
 
         let hovered_col = hover.filter(|(r, _)| *r == row_idx).map(|(_, c)| c);
         let hovered_row = hovered_col.is_some();
-        let tab_num = tab.position + 1;
+        let active_drag = self.tab_drag.as_ref().filter(|d| d.dragged);
+        let is_drag_source = active_drag.is_some_and(|d| d.source_tab_id == tab.tab_id);
+        let drag_drop_up = active_drag.and_then(|d| {
+            if d.target_position == tab_idx && d.source_tab_id != tab.tab_id {
+                Some(d.target_position < d.source_position)
+            } else {
+                None
+            }
+        });
+        let tab_num = tab_idx + 1;
         let bell_mark = if tab.has_bell_notification || tab.is_flashing_bell {
             "!"
         } else {
@@ -3151,7 +3361,25 @@ impl VerticalTabsPlugin {
             } else {
                 format!("{tab_num}{bell_mark}")
             };
-            if tab.active {
+            if let Some(moving_up) = drag_drop_up {
+                let marker = if moving_up { "▲" } else { "▼" };
+                let rest_w = inner_cols.saturating_sub(display_width(marker));
+                let body = center_to_width(&truncate_to_width(&num_label, rest_w, ""), rest_w);
+                let _ = write!(
+                    out,
+                    "{}{}{}{}{}{}",
+                    BG_BTN_ACTIVE, FG_ACCENT, marker, BOLD, FG_BRIGHT, body
+                );
+            } else if is_drag_source {
+                let marker = if inner_cols >= 4 { "↕" } else { "" };
+                let rest_w = inner_cols.saturating_sub(display_width(marker));
+                let body = center_to_width(&truncate_to_width(&num_label, rest_w, ""), rest_w);
+                let _ = write!(
+                    out,
+                    "{}{}{}{}{}{}",
+                    BG_TAB_HOVER, DIM, FG_ACCENT, marker, FG_MUTED, body
+                );
+            } else if tab.active {
                 let marker = if inner_cols >= 4 { "▌" } else { "" };
                 let rest_w = inner_cols.saturating_sub(display_width(marker));
                 let body = center_to_width(&truncate_to_width(&num_label, rest_w, ""), rest_w);
@@ -3175,6 +3403,42 @@ impl VerticalTabsPlugin {
                 );
                 let _ = write!(out, "{}{}{}", bg, fg, body);
             }
+            return None;
+        }
+
+        if let Some(moving_up) = drag_drop_up {
+            let marker = if inner_cols >= 6 {
+                if moving_up { "▲ " } else { "▼ " }
+            } else if moving_up {
+                "▲"
+            } else {
+                "▼"
+            };
+            let marker_w = display_width(marker);
+            let body = format!("{tab_num}: {}", tab.name);
+            let text_budget = inner_cols.saturating_sub(marker_w);
+            let truncated = truncate_to_width(&body, text_budget, &self.ellipsis);
+            let padded_body = pad_to_width(&truncated, text_budget);
+            let _ = write!(
+                out,
+                "{}{}{}{}{}{}",
+                BG_BTN_ACTIVE, FG_ACCENT, marker, BOLD, FG_BRIGHT, padded_body
+            );
+            return None;
+        }
+
+        if is_drag_source {
+            let marker = if inner_cols >= 6 { "↕ " } else { "↕" };
+            let marker_w = display_width(marker);
+            let body = format!("{tab_num}: {}", tab.name);
+            let text_budget = inner_cols.saturating_sub(marker_w);
+            let truncated = truncate_to_width(&body, text_budget, &self.ellipsis);
+            let padded_body = pad_to_width(&truncated, text_budget);
+            let _ = write!(
+                out,
+                "{}{}{}{}{}{}",
+                BG_TAB_HOVER, DIM, FG_ACCENT, marker, FG_MUTED, padded_body
+            );
             return None;
         }
 
@@ -3531,6 +3795,40 @@ impl ZellijSharedPlugin for VerticalTabsPlugin {
                     RenderResponse::Nothing
                 }
             }
+            "vtabs_move_tab" => {
+                // Payload format: "pos:<from_pos>:<to_pos>" or "<tab_id>:<to_pos>"
+                if let Some(payload) = pipe_message.payload.as_deref() {
+                    let parts: Vec<&str> = payload.trim().split(':').collect();
+                    let moved = match parts.as_slice() {
+                        ["pos", from_s, to_s] => {
+                            if let (Ok(from_idx), Ok(to_idx)) =
+                                (from_s.parse::<usize>(), to_s.parse::<usize>())
+                            {
+                                self.tabs
+                                    .get(from_idx)
+                                    .map(|t| t.tab_id)
+                                    .is_some_and(|id| self.move_tab_to_position(id, to_idx))
+                            } else {
+                                false
+                            }
+                        }
+                        [id_s, to_s] => {
+                            if let (Ok(tab_id), Ok(to_pos)) =
+                                (id_s.parse::<usize>(), to_s.parse::<usize>())
+                            {
+                                self.move_tab_to_position(tab_id, to_pos)
+                            } else {
+                                false
+                            }
+                        }
+                        _ => false,
+                    };
+                    if moved {
+                        return RenderResponse::All;
+                    }
+                }
+                RenderResponse::Nothing
+            }
             _ => RenderResponse::Nothing,
         }
     }
@@ -3556,15 +3854,14 @@ impl ZellijSharedPlugin for VerticalTabsPlugin {
                     RenderResponse::All
                 }
             },
-            Event::TabUpdate(mut tab_info) => {
-                tab_info.sort_by_key(|t| t.position);
+            Event::TabUpdate(tab_info) => {
                 let previous_tab_ids: BTreeSet<usize> =
                     self.tabs.iter().map(|t| t.tab_id).collect();
                 let new_active_id = tab_info.iter().find(|t| t.active).map(|t| t.tab_id);
                 let active_changed = new_active_id != self.last_active_tab_id;
                 let count_changed = tab_info.len() != self.tabs.len();
 
-                self.tabs = tab_info;
+                self.sync_tabs_with_custom_order(tab_info);
                 self.last_active_tab_id = new_active_id;
                 self.reconcile_live_tabs(&previous_tab_ids);
 
@@ -3603,6 +3900,19 @@ impl ZellijSharedPlugin for VerticalTabsPlugin {
                     self.persist_state_if_ready();
                 } else {
                     self.state_dirty = true;
+                }
+
+                if let Some(mut drag) = self.tab_drag.take() {
+                    if let Some(found_idx) = self
+                        .tabs
+                        .iter()
+                        .position(|t| t.tab_id == drag.source_tab_id)
+                    {
+                        let max_idx = self.tabs.len().saturating_sub(1);
+                        drag.source_position = found_idx;
+                        drag.target_position = drag.target_position.min(max_idx);
+                        self.tab_drag = Some(drag);
+                    }
                 }
 
                 if active_changed || count_changed {
@@ -3727,6 +4037,17 @@ impl ZellijSharedPlugin for VerticalTabsPlugin {
         }
 
         print!("{frame}");
+    }
+}
+
+fn host_switch_tab_to(tab_idx: u32) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        switch_tab_to(tab_idx);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = tab_idx;
     }
 }
 
@@ -6171,5 +6492,116 @@ mod tests {
             extract_plugin_location_from_pane_info(&p2).as_deref(),
             Some("file:D:/Custom/Zellij/data/plugins/vertical-tabs.wasm")
         );
+    }
+
+    #[test]
+    fn tab_drag_and_drop_reorders_tabs_with_visual_feedback_and_safe_cancel() {
+        let mut plugin = VerticalTabsPlugin::default();
+        plugin.ensure_initialized();
+        plugin.permissions_granted = true;
+        plugin.slots.insert(10, SlotState::new(SlotRole::Main));
+        plugin.slots.insert(20, SlotState::new(SlotRole::Main));
+        for id in [10, 20] {
+            if let Some(s) = plugin.slots.get_mut(&id) {
+                s.rows = 12;
+                s.cols = 24;
+            }
+        }
+        // Layout: Row 0=Ctrl, 1=Sep, 2=Action, 3=Sep, 4=Tab0(id=101), 5=Tab1(id=102), 6=Tab2(id=103)
+        plugin.sync_tabs_with_custom_order(vec![
+            make_tab(0, 101, "Alpha", true),
+            make_tab(1, 102, "Beta", false),
+            make_tab(2, 103, "Gamma", false),
+        ]);
+        let tab_names = |p: &VerticalTabsPlugin| -> Vec<String> {
+            p.tabs.iter().map(|t| t.name.clone()).collect()
+        };
+
+        // 1. Plain single click + release on same row must NOT reorder or redraw on release
+        assert_eq!(
+            plugin.handle_mouse(10, Mouse::LeftClick(4, 4)),
+            RenderResponse::All
+        );
+        assert_eq!(
+            plugin.handle_mouse(10, Mouse::Hold(4, 6)),
+            RenderResponse::Nothing
+        );
+        assert_eq!(
+            plugin.handle_mouse(10, Mouse::Release(4, 6)),
+            RenderResponse::Nothing
+        );
+        assert_eq!(tab_names(&plugin), vec!["Alpha", "Beta", "Gamma"]);
+
+        // 2. Drag non-active Tab2 (row 6, id=103) up to Tab0 (row 4), even if focus switches
+        //    slots (slot 10 -> slot 20) mid-drag.
+        assert_eq!(
+            plugin.handle_mouse(10, Mouse::LeftClick(6, 4)),
+            RenderResponse::All
+        );
+        assert_eq!(
+            plugin.handle_mouse(20, Mouse::Hold(4, 4)),
+            RenderResponse::All
+        );
+        assert!(plugin
+            .tab_drag
+            .as_ref()
+            .is_some_and(|d| d.dragged && d.target_position == 0));
+
+        // Visual feedback: source row shows "↕ ", drop target row shows "▲ "
+        let frame = plugin.render_frame_for_slot(12, 24, SlotRole::Main, None);
+        assert!(frame.contains("↕ "), "drag source marker must be rendered");
+        assert!(
+            frame.contains("▲ "),
+            "drop target up-arrow marker must be rendered"
+        );
+
+        assert_eq!(
+            plugin.handle_mouse(20, Mouse::Release(4, 4)),
+            RenderResponse::All
+        );
+        assert!(plugin.tab_drag.is_none());
+        assert_eq!(tab_names(&plugin), vec!["Gamma", "Alpha", "Beta"]);
+        assert!(plugin.state_dirty);
+
+        // Subsequent TabUpdate from Zellij (still in original server positions 0,1,2) preserves
+        // our custom display order and appends any new tab to the end.
+        plugin.sync_tabs_with_custom_order(vec![
+            make_tab(0, 101, "Alpha", false),
+            make_tab(1, 102, "Beta", false),
+            make_tab(2, 103, "Gamma", true),
+            make_tab(3, 104, "Delta", false),
+        ]);
+        assert_eq!(tab_names(&plugin), vec!["Gamma", "Alpha", "Beta", "Delta"]);
+
+        // 3. Drag Gamma (row 4, id=103) below the tab list (empty row 10) -> clamps to last pos (3)
+        assert_eq!(
+            plugin.handle_mouse(10, Mouse::LeftClick(4, 4)),
+            RenderResponse::All
+        );
+        assert_eq!(
+            plugin.handle_mouse(10, Mouse::Hold(10, 4)),
+            RenderResponse::All
+        );
+        let frame_down = plugin.render_frame_for_slot(12, 24, SlotRole::Main, None);
+        assert!(
+            frame_down.contains("▼ "),
+            "drop target down-arrow marker must be rendered"
+        );
+        assert_eq!(
+            plugin.handle_mouse(10, Mouse::Release(10, 4)),
+            RenderResponse::All
+        );
+        assert_eq!(tab_names(&plugin), vec!["Alpha", "Beta", "Delta", "Gamma"]);
+
+        // 4. If user releases outside pane and later hovers back, Hover cancels drag cleanly
+        plugin.handle_mouse(10, Mouse::LeftClick(4, 4));
+        plugin.handle_mouse(10, Mouse::Hold(6, 4));
+        assert!(plugin.tab_drag.as_ref().is_some_and(|d| d.dragged));
+        assert_eq!(
+            plugin.handle_mouse(10, Mouse::Hover(5, 4)),
+            RenderResponse::All
+        );
+        assert!(plugin.tab_drag.is_none());
+        assert_eq!(tab_names(&plugin), vec!["Alpha", "Beta", "Delta", "Gamma"]);
     }
 }
