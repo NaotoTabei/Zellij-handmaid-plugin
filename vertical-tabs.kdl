@@ -5,13 +5,25 @@
 layout {
     default_tab_template {
         pane split_direction="vertical" {
-            // Slim 7-column rail (collapsed to 0 cols while the main sidebar is expanded)
+            // Slim 7-column rail (collapsed to 0 cols while expanded)
             pane size=7 borderless=true {
                 plugin location="file:~/AppData/Roaming/Zellij/data/plugins/vertical-tabs.wasm" {
                     role "slim"
                 }
             }
-            // Main resizable vertical tab sidebar (~24 cols initial, expandable by drag or [-]/[+])
+            // Narrow 12-column rail (-2 shrink tier below main's native floor)
+            pane size=12 borderless=true {
+                plugin location="file:~/AppData/Roaming/Zellij/data/plugins/vertical-tabs.wasm" {
+                    role "narrow"
+                }
+            }
+            // Medium 16-column rail (-1 shrink tier below main's native floor)
+            pane size=16 borderless=true {
+                plugin location="file:~/AppData/Roaming/Zellij/data/plugins/vertical-tabs.wasm" {
+                    role "medium"
+                }
+            }
+            // Main resizable vertical tab sidebar (~20-26 cols initial, expandable by [-]/[+])
             pane size="8%" borderless=true {
                 plugin location="file:~/AppData/Roaming/Zellij/data/plugins/vertical-tabs.wasm" {
                     role "main"

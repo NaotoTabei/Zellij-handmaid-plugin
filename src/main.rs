@@ -12,6 +12,8 @@ use zellij_tile::shim::prost::Message;
 
 const DEFAULT_SIDEBAR_WIDTH: usize = 24;
 const SLIM_SIDEBAR_WIDTH: usize = 7;
+const NARROW_SIDEBAR_WIDTH: usize = 12;
+const MEDIUM_SIDEBAR_WIDTH: usize = 16;
 const MIN_SIDEBAR_COLS: usize = 6;
 const MIN_EXPANDED_COLS: usize = 17;
 const MAX_SIDEBAR_COLS: usize = 80;
@@ -126,7 +128,44 @@ impl NewTabCwdMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SlotRole {
     Main,
+    Medium,
+    Narrow,
     Slim,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum SidebarTier {
+    #[default]
+    Main,
+    Medium,
+    Narrow,
+}
+
+impl SidebarTier {
+    fn as_role(self) -> SlotRole {
+        match self {
+            Self::Main => SlotRole::Main,
+            Self::Medium => SlotRole::Medium,
+            Self::Narrow => SlotRole::Narrow,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Main => "main",
+            Self::Medium => "medium",
+            Self::Narrow => "narrow",
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "main" => Some(Self::Main),
+            "medium" => Some(Self::Medium),
+            "narrow" => Some(Self::Narrow),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -176,6 +215,8 @@ impl SlotState {
             rows: 24,
             cols: match role {
                 SlotRole::Slim => SLIM_SIDEBAR_WIDTH,
+                SlotRole::Narrow => NARROW_SIDEBAR_WIDTH,
+                SlotRole::Medium => MEDIUM_SIDEBAR_WIDTH,
                 SlotRole::Main => DEFAULT_SIDEBAR_WIDTH,
             },
             base_percent: normalized_base,
@@ -220,6 +261,7 @@ struct SavedTab {
 struct PersistedState {
     width_cols: Option<usize>,
     width_percent: Option<usize>,
+    width_tier: Option<SidebarTier>,
     collapsed: Option<bool>,
     tabs: Vec<SavedTab>,
 }
@@ -289,7 +331,7 @@ struct RenderPlan {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TabDragState {
-    is_slim: bool,
+    role: SlotRole,
     source_tab_id: usize,
     source_position: usize,
     target_position: usize,
@@ -311,6 +353,7 @@ struct VerticalTabsPlugin {
     profiles: Vec<Profile>,
     default_profile_idx: usize,
     sidebar_width: usize,
+    sidebar_tier: SidebarTier,
     collapsed: bool,
     plugin_location: Option<String>,
     raw_config: BTreeMap<String, String>,
@@ -701,23 +744,53 @@ impl VerticalTabsPlugin {
         }
     }
 
+    fn active_visible_role(&self) -> SlotRole {
+        if self.collapsed {
+            SlotRole::Slim
+        } else {
+            self.sidebar_tier.as_role()
+        }
+    }
+
+    fn has_role_peer(&self, role: SlotRole) -> bool {
+        self.slots.values().any(|s| s.role == role)
+    }
+
+    fn active_slot_id_for_role(&self, role: SlotRole) -> Option<SlotId> {
+        if let Some(active_tab_id) = self.active_tab().map(|t| t.tab_id) {
+            if let Some(slot_id) = self.slots.iter().find_map(|(&id, s)| {
+                (s.role == role && self.slot_to_tab_id.get(&id) == Some(&active_tab_id))
+                    .then_some(id)
+            }) {
+                return Some(slot_id);
+            }
+        }
+        self.slots
+            .iter()
+            .find(|(_, s)| s.role == role)
+            .map(|(&id, _)| id)
+    }
+
+    fn active_visible_slot_id(&self) -> Option<SlotId> {
+        self.active_slot_id_for_role(self.active_visible_role())
+            .or_else(|| self.active_main_slot_id())
+    }
+
     fn sync_slot_collapsed(&self, slot_id: SlotId) {
         let Some(slot) = self.slots.get(&slot_id) else {
             return;
         };
-        let should_collapse = match slot.role {
-            SlotRole::Main => self.collapsed,
-            SlotRole::Slim => !self.collapsed,
-        };
+        let should_collapse = slot.role != self.active_visible_role();
         host_set_collapsed_slot(slot_id, should_collapse);
     }
 
     fn sync_all_slots_collapsed(&self) {
-        // Hide the outgoing role FIRST, then reveal the incoming role (prioritizing the active
+        // Hide all outgoing roles FIRST, then reveal the incoming role (prioritizing the active
         // tab's slots first so the visible sidebar updates before background tabs). Hiding the
         // outgoing slot before revealing the incoming slot prevents Zellij from recalculating and
         // resetting the newly revealed slot's width back to 8% when the outgoing slot collapses.
         let active_tab_id = self.active_tab().map(|t| t.tab_id);
+        let visible_role = self.active_visible_role();
         let mut hide_active = Vec::new();
         let mut hide_other = Vec::new();
         let mut show_active = Vec::new();
@@ -726,10 +799,7 @@ impl VerticalTabsPlugin {
         for (&slot_id, slot) in &self.slots {
             let is_active = active_tab_id
                 .is_some_and(|tid| self.slot_to_tab_id.get(&slot_id) == Some(&tid));
-            let should_hide = match slot.role {
-                SlotRole::Main => self.collapsed,
-                SlotRole::Slim => !self.collapsed,
-            };
+            let should_hide = slot.role != visible_role;
             if should_hide {
                 if is_active {
                     hide_active.push(slot_id);
@@ -766,28 +836,100 @@ impl VerticalTabsPlugin {
         }
     }
 
-    fn active_slim_slot_id(&self) -> Option<SlotId> {
-        if let Some(active_tab_id) = self.active_tab().map(|t| t.tab_id) {
-            if let Some(slot_id) = self.slots.iter().find_map(|(&id, s)| {
-                (s.role == SlotRole::Slim
-                    && self.slot_to_tab_id.get(&id) == Some(&active_tab_id))
-                .then_some(id)
-            }) {
-                return Some(slot_id);
-            }
-        }
-        self.slots
-            .iter()
-            .find(|(_, s)| s.role == SlotRole::Slim)
-            .map(|(&id, _)| id)
-    }
-
     fn pending_stale_limit(&self) -> u8 {
         self.tabs
             .len()
             .saturating_mul(3)
             .max(MAX_PENDING_SYNC_STALE_RENDERS as usize)
             .min(60) as u8
+    }
+
+    fn reveal_main_tier_with_steps(&mut self, target_steps: usize) {
+        self.shared_resize_steps = Some(target_steps);
+        self.shared_main_percent = Some(steps_to_percent(target_steps));
+        self.width_sync_epoch = self.width_sync_epoch.saturating_add(1);
+        let has_screen = self.has_known_screen_cols();
+        let screen_cols = if has_screen { self.screen_cols() } else { 0 };
+        if has_screen {
+            let expected_cols = percent_to_cols(steps_to_percent(target_steps), screen_cols);
+            self.record_shared_main_width(expected_cols);
+        }
+        let active_tab_id = self.active_tab().map(|t| t.tab_id);
+        let active_main = self.active_main_slot_id();
+
+        // 1. Hide all non-Main slots on the ACTIVE tab FIRST, then show and resize the active Main
+        //    slot in one burst so the visible sidebar snaps directly to target width without gap.
+        let active_non_mains: Vec<SlotId> = self
+            .slots
+            .iter()
+            .filter(|(&id, s)| {
+                s.role != SlotRole::Main
+                    && active_tab_id
+                        .is_some_and(|tid| self.slot_to_tab_id.get(&id) == Some(&tid))
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        for id in active_non_mains {
+            host_set_collapsed_slot(id, true);
+        }
+        if let Some(main_id) = active_main {
+            host_set_collapsed_slot(main_id, false);
+            self.expand_main_slot_to_target(main_id, target_steps, has_screen, screen_cols);
+        }
+
+        // 2. Now update all remaining background tabs
+        let other_non_mains: Vec<SlotId> = self
+            .slots
+            .iter()
+            .filter(|(&id, s)| {
+                s.role != SlotRole::Main
+                    && !active_tab_id
+                        .is_some_and(|tid| self.slot_to_tab_id.get(&id) == Some(&tid))
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        let other_mains: Vec<SlotId> = self
+            .slots
+            .iter()
+            .filter(|(&id, s)| s.role == SlotRole::Main && Some(id) != active_main)
+            .map(|(&id, _)| id)
+            .collect();
+        for id in other_non_mains {
+            host_set_collapsed_slot(id, true);
+        }
+        for id in other_mains {
+            host_set_collapsed_slot(id, false);
+            self.expand_main_slot_to_target(id, target_steps, has_screen, screen_cols);
+        }
+    }
+
+    fn switch_to_tier(&mut self, next_tier: SidebarTier, restore_saved_main_steps: bool) {
+        if self.renaming.is_some() {
+            self.finish_rename(false);
+        }
+        self.sidebar_tier = next_tier;
+        self.collapsed = false;
+        self.dropdown_open = false;
+        self.pending_master_resize_slot = None;
+        for slot in self.slots.values_mut() {
+            slot.hover = None;
+        }
+        if next_tier == SidebarTier::Main {
+            let target_steps = if restore_saved_main_steps {
+                self.target_expanded_steps()
+            } else if self.has_known_screen_cols() {
+                min_usable_steps_for_screen(self.screen_cols())
+            } else {
+                0
+            };
+            self.reveal_main_tier_with_steps(target_steps);
+        } else {
+            self.sync_all_slots_collapsed();
+        }
+        if self.permissions_granted {
+            move_focus(Direction::Right);
+        }
+        self.state_dirty = true;
     }
 
     fn set_collapsed(&mut self, collapsed: bool) {
@@ -800,47 +942,9 @@ impl VerticalTabsPlugin {
         for slot in self.slots.values_mut() {
             slot.hover = None;
         }
-        if !collapsed {
+        if !collapsed && self.sidebar_tier == SidebarTier::Main {
             let target_steps = self.target_expanded_steps();
-            self.shared_resize_steps = Some(target_steps);
-            self.shared_main_percent = Some(steps_to_percent(target_steps));
-            self.width_sync_epoch = self.width_sync_epoch.saturating_add(1);
-            let has_screen = self.has_known_screen_cols();
-            let screen_cols = if has_screen { self.screen_cols() } else { 0 };
-            let active_main = self.active_main_slot_id();
-            let active_slim = self.active_slim_slot_id();
-
-            // 1. Expand and resize the ACTIVE tab completely FIRST (hide slim -> show main ->
-            //    resize main to target_steps) before touching background tabs so the visible
-            //    sidebar snaps straight to target width in lockstep with the terminal pane.
-            if let Some(slim_id) = active_slim {
-                host_set_collapsed_slot(slim_id, true);
-            }
-            if let Some(main_id) = active_main {
-                host_set_collapsed_slot(main_id, false);
-                self.expand_main_slot_to_target(main_id, target_steps, has_screen, screen_cols);
-            }
-
-            // 2. Now update all remaining background tabs
-            let other_slims: Vec<SlotId> = self
-                .slots
-                .iter()
-                .filter(|(&id, s)| s.role == SlotRole::Slim && Some(id) != active_slim)
-                .map(|(&id, _)| id)
-                .collect();
-            let other_mains: Vec<SlotId> = self
-                .slots
-                .iter()
-                .filter(|(&id, s)| s.role == SlotRole::Main && Some(id) != active_main)
-                .map(|(&id, _)| id)
-                .collect();
-            for id in other_slims {
-                host_set_collapsed_slot(id, true);
-            }
-            for id in other_mains {
-                host_set_collapsed_slot(id, false);
-                self.expand_main_slot_to_target(id, target_steps, has_screen, screen_cols);
-            }
+            self.reveal_main_tier_with_steps(target_steps);
         } else {
             self.sync_all_slots_collapsed();
         }
@@ -1154,8 +1258,31 @@ impl VerticalTabsPlugin {
         if self.renaming.is_some() {
             self.finish_rename(false);
         }
-        let source_cols = self.live_slot_cols(source_slot_id);
         let screen_cols = self.screen_cols();
+        let main_floor_cols = if self.has_known_screen_cols() {
+            let min_usable = min_usable_steps_for_screen(screen_cols);
+            percent_to_cols(steps_to_percent(min_usable), screen_cols)
+        } else {
+            DEFAULT_SIDEBAR_WIDTH
+        };
+
+        match self.sidebar_tier {
+            SidebarTier::Narrow => {
+                if self.has_role_peer(SlotRole::Medium) && main_floor_cols > MEDIUM_SIDEBAR_WIDTH {
+                    self.switch_to_tier(SidebarTier::Medium, false);
+                } else {
+                    self.switch_to_tier(SidebarTier::Main, false);
+                }
+                return;
+            }
+            SidebarTier::Medium => {
+                self.switch_to_tier(SidebarTier::Main, false);
+                return;
+            }
+            SidebarTier::Main => {}
+        }
+
+        let source_cols = self.live_slot_cols(source_slot_id);
         let max_cols = self.max_allowed_width();
         let current_steps = self.target_expanded_steps();
         let max_steps = max_steps_for_screen(screen_cols);
@@ -1216,14 +1343,36 @@ impl VerticalTabsPlugin {
         }
     }
 
-    /// Shrinks all `Main` slots by one step together, or collapses all tabs into the slim rail
-    /// if shrinking further would hit Zellij's native floor or compress the control bar below
-    /// `MIN_EXPANDED_COLS` (guaranteeing `[+]` can never disappear).
-    /// Returns `true` if the sidebar transitioned to collapsed mode.
+    /// Shrinks the sidebar by one step across `Main` -> `Medium` (16 cols) -> `Narrow` (12 cols)
+    /// -> `Slim` (7 cols). Falls back cleanly when fixed tier slots are absent or would not
+    /// actually narrow below `Main`'s floor.
+    /// Returns `true` if the sidebar transitioned to collapsed (`Slim`) mode.
     fn shrink_all_main_slots(&mut self, source_slot_id: SlotId) -> bool {
         if self.renaming.is_some() {
             self.finish_rename(false);
         }
+        match self.sidebar_tier {
+            SidebarTier::Medium => {
+                if self.has_role_peer(SlotRole::Narrow) {
+                    self.switch_to_tier(SidebarTier::Narrow, false);
+                    return false;
+                }
+                if self.has_slim_peer() {
+                    self.set_collapsed(true);
+                    return true;
+                }
+                return false;
+            }
+            SidebarTier::Narrow => {
+                if self.has_slim_peer() {
+                    self.set_collapsed(true);
+                    return true;
+                }
+                return false;
+            }
+            SidebarTier::Main => {}
+        }
+
         let source_cols = self.live_slot_cols(source_slot_id);
         let screen_cols = self.screen_cols();
         let current_steps = self.target_expanded_steps();
@@ -1245,11 +1394,24 @@ impl VerticalTabsPlugin {
                 && (current_steps <= min_usable || predicted_cols < MIN_EXPANDED_COLS));
 
         if hits_floor {
+            let restore_steps = current_steps.max(min_usable);
+            self.shared_resize_steps = Some(restore_steps);
+            self.shared_main_percent = Some(steps_to_percent(restore_steps));
+            let current_main_cols = if self.has_known_screen_cols() {
+                percent_to_cols(steps_to_percent(restore_steps), screen_cols)
+            } else {
+                source_cols
+            };
+
+            if current_main_cols > MEDIUM_SIDEBAR_WIDTH && self.has_role_peer(SlotRole::Medium) {
+                self.switch_to_tier(SidebarTier::Medium, false);
+                return false;
+            }
+            if current_main_cols > NARROW_SIDEBAR_WIDTH && self.has_role_peer(SlotRole::Narrow) {
+                self.switch_to_tier(SidebarTier::Narrow, false);
+                return false;
+            }
             if self.has_slim_peer() {
-                // Keep shared_resize_steps at a usable expanded width so [>|] always restores cleanly
-                let restore_steps = current_steps.max(min_usable);
-                self.shared_resize_steps = Some(restore_steps);
-                self.shared_main_percent = Some(steps_to_percent(restore_steps));
                 self.set_collapsed(true);
                 return true;
             }
@@ -1654,11 +1816,7 @@ impl VerticalTabsPlugin {
     }
 
     fn ensure_active_visible_for_any_slot(&mut self) {
-        let preferred_role = if self.collapsed {
-            SlotRole::Slim
-        } else {
-            SlotRole::Main
-        };
+        let preferred_role = self.active_visible_role();
         let dims = self
             .slots
             .values()
@@ -1908,9 +2066,15 @@ impl VerticalTabsPlugin {
             }
         });
 
+        let width_tier = match self.sidebar_tier {
+            SidebarTier::Main => None,
+            other => Some(other),
+        };
+
         PersistedState {
             width_cols,
             width_percent: self.shared_main_percent,
+            width_tier,
             collapsed: Some(self.collapsed),
             tabs: saved_tabs,
         }
@@ -2040,8 +2204,16 @@ impl VerticalTabsPlugin {
             }
         }
 
+        if let Some(tier) = state.width_tier {
+            if tier == SidebarTier::Main || self.has_role_peer(tier.as_role()) {
+                self.sidebar_tier = tier;
+            }
+        }
+
         if state.collapsed == Some(true) && self.has_slim_peer() {
             self.collapsed = true;
+            self.sync_all_slots_collapsed();
+        } else if self.sidebar_tier != SidebarTier::Main {
             self.sync_all_slots_collapsed();
         }
 
@@ -2348,16 +2520,17 @@ impl VerticalTabsPlugin {
     fn handle_control_bar_click(
         &mut self,
         slot_id: SlotId,
-        is_slim: bool,
+        slot_role: SlotRole,
         cols: usize,
         ctrl: ControlBarLayout,
         col: usize,
     ) -> RenderResponse {
         // Ignore stale clicks delivered to an outgoing slot mid-transition (e.g. Main slot
-        // receiving a queued click right after collapsing into Slim).
-        if is_slim != self.collapsed {
+        // receiving a queued click right after collapsing into Slim or switching width tier).
+        if slot_role != self.active_visible_role() {
             return RenderResponse::Nothing;
         }
+        let is_slim = slot_role == SlotRole::Slim;
         self.dropdown_open = false;
         let inner_cols = content_width(cols);
         let hit_toggle = (is_slim && col < inner_cols)
@@ -2392,7 +2565,8 @@ impl VerticalTabsPlugin {
         };
         let rows = slot_snapshot.rows.max(1);
         let cols = slot_snapshot.cols.max(1);
-        let is_slim = slot_snapshot.role == SlotRole::Slim;
+        let slot_role = slot_snapshot.role;
+        let is_slim = slot_role == SlotRole::Slim;
         let compact = is_slim;
         let plan = self.compute_layout(rows, cols, compact);
 
@@ -2435,7 +2609,7 @@ impl VerticalTabsPlugin {
                 };
                 match kind {
                     RowKind::ControlBar(ctrl) => {
-                        self.handle_control_bar_click(slot_id, is_slim, cols, ctrl, col)
+                        self.handle_control_bar_click(slot_id, slot_role, cols, ctrl, col)
                     }
                     RowKind::ActionBar {
                         dropdown_start_col,
@@ -2506,7 +2680,7 @@ impl VerticalTabsPlugin {
                             // an inactive tab does not immediately switch tabs and break Zellij's
                             // mouse hold stream mid-drag.
                             self.tab_drag = Some(TabDragState {
-                                is_slim,
+                                role: slot_role,
                                 source_tab_id: tab.tab_id,
                                 source_position: tab_idx,
                                 target_position: tab_idx,
@@ -2561,7 +2735,7 @@ impl VerticalTabsPlugin {
                 let Some(mut drag) = self.tab_drag.clone() else {
                     return RenderResponse::Nothing;
                 };
-                if drag.is_slim != is_slim || self.renaming.is_some() || self.dropdown_open {
+                if drag.role != slot_role || self.renaming.is_some() || self.dropdown_open {
                     return RenderResponse::Nothing;
                 }
                 let Some(next_target) = self.resolve_drag_target_position(&plan, line, true) else {
@@ -2587,7 +2761,7 @@ impl VerticalTabsPlugin {
                 let Some(drag) = self.tab_drag.take() else {
                     return RenderResponse::Nothing;
                 };
-                if drag.is_slim != is_slim {
+                if drag.role != slot_role {
                     return RenderResponse::Nothing;
                 }
                 if !drag.dragged {
@@ -2618,7 +2792,7 @@ impl VerticalTabsPlugin {
                     // tapping [-] / [+] arrives from Zellij as Mouse::DoubleClick. Handle control
                     // bar & overflow buttons identically to LeftClick so there is zero lag.
                     RowKind::ControlBar(ctrl) => {
-                        self.handle_control_bar_click(slot_id, is_slim, cols, ctrl, col)
+                        self.handle_control_bar_click(slot_id, slot_role, cols, ctrl, col)
                     }
                     RowKind::OverflowUp { .. } => {
                         self.dropdown_open = false;
@@ -2737,12 +2911,14 @@ impl VerticalTabsPlugin {
 
     fn sync_tabs_with_custom_order(&mut self, mut tab_info: Vec<TabInfo>) {
         tab_info.sort_by_key(|t| t.position);
-        if tab_info.iter().any(|t| t.tab_id == 0) {
+        let live_ids: BTreeSet<usize> = tab_info.iter().map(|t| t.tab_id).collect();
+        // Zellij 0.46.1 assigns `tab_id` starting at 0 (0, 1, 2, ...), so 0 is a valid tab ID.
+        // Only fall back to server position order if duplicate IDs are present (e.g., synthetic tests).
+        if live_ids.len() != tab_info.len() {
             self.tabs = tab_info;
             self.tab_order.clear();
             return;
         }
-        let live_ids: BTreeSet<usize> = tab_info.iter().map(|t| t.tab_id).collect();
         self.tab_order.retain(|id| live_ids.contains(id));
         for tab in &tab_info {
             if !self.tab_order.contains(&tab.tab_id) {
@@ -2833,7 +3009,8 @@ impl VerticalTabsPlugin {
         }
         let tab = self.tabs.remove(from_idx);
         self.tabs.insert(target_idx, tab);
-        if self.tabs.iter().all(|t| t.tab_id > 0) {
+        let unique_ids: BTreeSet<usize> = self.tabs.iter().map(|t| t.tab_id).collect();
+        if unique_ids.len() == self.tabs.len() {
             self.tab_order = self.tabs.iter().map(|t| t.tab_id).collect();
         }
         self.state_dirty = true;
@@ -3660,14 +3837,16 @@ impl ZellijSharedPlugin for VerticalTabsPlugin {
 
     fn slot_added(&mut self, slot: Slot) {
         self.ensure_initialized();
-        let role = if slot
+        let role = match slot
             .configuration
             .get("role")
-            .is_some_and(|r| r.trim().eq_ignore_ascii_case("slim"))
+            .map(|r| r.trim().to_ascii_lowercase())
+            .as_deref()
         {
-            SlotRole::Slim
-        } else {
-            SlotRole::Main
+            Some("slim") => SlotRole::Slim,
+            Some("narrow") => SlotRole::Narrow,
+            Some("medium") => SlotRole::Medium,
+            _ => SlotRole::Main,
         };
 
         let base_percent = slot
@@ -3727,17 +3906,19 @@ impl ZellijSharedPlugin for VerticalTabsPlugin {
                 RenderResponse::All
             }
             "vtabs_grow" => {
-                if let Some(main_id) = self.active_main_slot_id() {
-                    if self.collapsed {
-                        self.set_collapsed(false);
-                    }
-                    self.grow_all_main_slots(main_id);
+                if self.collapsed {
+                    self.set_collapsed(false);
+                }
+                if let Some(slot_id) = self.active_visible_slot_id() {
+                    self.grow_all_main_slots(slot_id);
                 }
                 RenderResponse::All
             }
             "vtabs_shrink" => {
-                if let Some(main_id) = self.active_main_slot_id() {
-                    self.shrink_all_main_slots(main_id);
+                if !self.collapsed {
+                    if let Some(slot_id) = self.active_visible_slot_id() {
+                        self.shrink_all_main_slots(slot_id);
+                    }
                 }
                 RenderResponse::All
             }
@@ -3747,11 +3928,13 @@ impl ZellijSharedPlugin for VerticalTabsPlugin {
                 RenderResponse::All
             }
             "vtabs_rename_active" => {
-                if let (Some(main_id), Some(active_idx)) =
-                    (self.active_main_slot_id(), self.active_tab_index())
-                {
-                    if self.start_rename(main_id, active_idx) {
-                        return RenderResponse::All;
+                if !self.collapsed {
+                    if let (Some(slot_id), Some(active_idx)) =
+                        (self.active_visible_slot_id(), self.active_tab_index())
+                    {
+                        if self.start_rename(slot_id, active_idx) {
+                            return RenderResponse::All;
+                        }
                     }
                 }
                 RenderResponse::Nothing
@@ -4407,6 +4590,14 @@ fn build_tab_layout_with_cwd(
     slim_cfg.insert("role".to_string(), "slim".to_string());
     let slim_block = format_plugin_block(plugin_location, &slim_cfg, "                ");
 
+    let mut narrow_cfg = BTreeMap::new();
+    narrow_cfg.insert("role".to_string(), "narrow".to_string());
+    let narrow_block = format_plugin_block(plugin_location, &narrow_cfg, "                ");
+
+    let mut medium_cfg = BTreeMap::new();
+    medium_cfg.insert("role".to_string(), "medium".to_string());
+    let medium_block = format_plugin_block(plugin_location, &medium_cfg, "                ");
+
     let mut main_cfg = plugin_config.clone();
     main_cfg.insert("role".to_string(), "main".to_string());
     let main_block = format_plugin_block(plugin_location, &main_cfg, "                ");
@@ -4428,7 +4619,7 @@ fn build_tab_layout_with_cwd(
     };
 
     format!(
-        "layout {{\n    tab name=\"{escaped_tab_name}\" focus=true {{\n        pane split_direction=\"vertical\" {{\n            pane size={SLIM_SIDEBAR_WIDTH} borderless=true {{\n{slim_block}\n            }}\n            pane size=\"{pct}%\" borderless=true {{\n{main_block}\n            }}\n{terminal_pane}\n        }}\n    }}\n}}\n"
+        "layout {{\n    tab name=\"{escaped_tab_name}\" focus=true {{\n        pane split_direction=\"vertical\" {{\n            pane size={SLIM_SIDEBAR_WIDTH} borderless=true {{\n{slim_block}\n            }}\n            pane size={NARROW_SIDEBAR_WIDTH} borderless=true {{\n{narrow_block}\n            }}\n            pane size={MEDIUM_SIDEBAR_WIDTH} borderless=true {{\n{medium_block}\n            }}\n            pane size=\"{pct}%\" borderless=true {{\n{main_block}\n            }}\n{terminal_pane}\n        }}\n    }}\n}}\n"
     )
 }
 
@@ -4672,6 +4863,9 @@ fn serialize_persisted_state_kdl(state: &PersistedState) -> String {
     if let Some(pct) = state.width_percent {
         let _ = writeln!(out, "// width_percent={pct}");
     }
+    if let Some(tier) = state.width_tier {
+        let _ = writeln!(out, "// width_tier={}", tier.as_str());
+    }
     if let Some(collapsed) = state.collapsed {
         let _ = writeln!(out, "// collapsed={collapsed}");
     }
@@ -4840,6 +5034,10 @@ fn parse_persisted_state_kdl(kdl: &str) -> PersistedState {
             } else if let Some(v) = meta.strip_prefix("width_percent=") {
                 if let Ok(n) = v.trim().parse::<usize>() {
                     state.width_percent = Some(n);
+                }
+            } else if let Some(v) = meta.strip_prefix("width_tier=") {
+                if let Some(tier) = SidebarTier::parse(v) {
+                    state.width_tier = Some(tier);
                 }
             } else if let Some(v) = meta.strip_prefix("collapsed=") {
                 match v.trim() {
@@ -5057,11 +5255,25 @@ fn control_bar_layout(inner_cols: usize, is_slim: bool) -> ControlBarLayout {
         };
     }
 
-    if inner_cols >= 16 {
-        // " [|<] ... [-] [+] "
+    if inner_cols >= 14 {
+        // " [|<] ... [-] [+] " (fits cleanly at Medium 16 cols -> inner_cols=15 as well as Main)
         let grow_end = inner_cols - 1;
         let grow_start = grow_end - 3;
         let shrink_end = grow_start - 1;
+        let shrink_start = shrink_end - 3;
+        ControlBarLayout {
+            toggle_start: 1,
+            toggle_end: 5,
+            shrink_start,
+            shrink_end,
+            grow_start,
+            grow_end,
+        }
+    } else if inner_cols >= 13 {
+        // " [|<] [-][+] "
+        let grow_end = inner_cols - 1;
+        let grow_start = grow_end - 3;
+        let shrink_end = grow_start;
         let shrink_start = shrink_end - 3;
         ControlBarLayout {
             toggle_start: 1,
@@ -5480,19 +5692,35 @@ mod tests {
         assert_eq!(tab_name.as_deref(), Some("WSL (Ubuntu)"));
         let split = &tiled.children[0];
         assert_eq!(split.children_split_direction, SplitDirection::Vertical);
-        assert_eq!(split.children.len(), 3);
+        assert_eq!(split.children.len(), 5);
 
         let slim = &split.children[0];
         assert_eq!(slim.split_size, Some(SplitSize::Fixed(SLIM_SIDEBAR_WIDTH)));
         assert_eq!(slim.borderless, Some(true));
         assert!(matches!(slim.run, Some(Run::Plugin(_))));
 
-        let main = &split.children[1];
+        let narrow = &split.children[1];
+        assert_eq!(
+            narrow.split_size,
+            Some(SplitSize::Fixed(NARROW_SIDEBAR_WIDTH))
+        );
+        assert_eq!(narrow.borderless, Some(true));
+        assert!(matches!(narrow.run, Some(Run::Plugin(_))));
+
+        let medium = &split.children[2];
+        assert_eq!(
+            medium.split_size,
+            Some(SplitSize::Fixed(MEDIUM_SIDEBAR_WIDTH))
+        );
+        assert_eq!(medium.borderless, Some(true));
+        assert!(matches!(medium.run, Some(Run::Plugin(_))));
+
+        let main = &split.children[3];
         assert_eq!(main.split_size, Some(SplitSize::Percent(8)));
         assert_eq!(main.borderless, Some(true));
         assert!(matches!(main.run, Some(Run::Plugin(_))));
 
-        let main_pane = &split.children[2];
+        let main_pane = &split.children[4];
         assert_eq!(main_pane.focus, Some(true));
         match &main_pane.run {
             Some(Run::Command(cmd)) => {
@@ -5800,6 +6028,7 @@ mod tests {
         let original = PersistedState {
             width_cols: Some(41),
             width_percent: Some(13),
+            width_tier: Some(SidebarTier::Medium),
             collapsed: Some(false),
             tabs: vec![
                 SavedTab {
@@ -5867,7 +6096,7 @@ mod tests {
         assert_eq!(layout.tabs.len(), 1);
         assert_eq!(layout.tabs[0].0.as_deref(), Some("バックエンド開発"));
         let split = &layout.tabs[0].1.children[0];
-        let main_pane = &split.children[2];
+        let main_pane = &split.children[4];
         match &main_pane.run {
             Some(Run::Command(cmd)) => {
                 assert_eq!(cmd.command.to_string_lossy(), "powershell.exe");
@@ -5907,6 +6136,7 @@ mod tests {
         let saved = PersistedState {
             width_cols: Some(41),
             width_percent: Some(13),
+            width_tier: None,
             collapsed: Some(false),
             tabs: vec![
                 SavedTab {
@@ -6113,6 +6343,7 @@ mod tests {
         let state = PersistedState {
             width_cols: Some(23),
             width_percent: Some(13),
+            width_tier: None,
             collapsed: Some(false),
             tabs: vec![SavedTab {
                 name: "PowerShell".to_string(),
@@ -6507,11 +6738,12 @@ mod tests {
                 s.cols = 24;
             }
         }
-        // Layout: Row 0=Ctrl, 1=Sep, 2=Action, 3=Sep, 4=Tab0(id=101), 5=Tab1(id=102), 6=Tab2(id=103)
+        // Layout: Row 0=Ctrl, 1=Sep, 2=Action, 3=Sep, 4=Tab0(id=0), 5=Tab1(id=1), 6=Tab2(id=2)
+        // Use 0-based tab IDs matching real Zellij 0.46.1 (where the first tab has tab_id == 0).
         plugin.sync_tabs_with_custom_order(vec![
-            make_tab(0, 101, "Alpha", true),
-            make_tab(1, 102, "Beta", false),
-            make_tab(2, 103, "Gamma", false),
+            make_tab(0, 0, "Alpha", true),
+            make_tab(1, 1, "Beta", false),
+            make_tab(2, 2, "Gamma", false),
         ]);
         let tab_names = |p: &VerticalTabsPlugin| -> Vec<String> {
             p.tabs.iter().map(|t| t.name.clone()).collect()
@@ -6563,13 +6795,22 @@ mod tests {
         assert_eq!(tab_names(&plugin), vec!["Gamma", "Alpha", "Beta"]);
         assert!(plugin.state_dirty);
 
-        // Subsequent TabUpdate from Zellij (still in original server positions 0,1,2) preserves
-        // our custom display order and appends any new tab to the end.
+        // Subsequent TabUpdate from Zellij (still in original server positions 0,1,2 with tab_id=0
+        // present) must preserve our custom display order and append any new tab to the end.
         plugin.sync_tabs_with_custom_order(vec![
-            make_tab(0, 101, "Alpha", false),
-            make_tab(1, 102, "Beta", false),
-            make_tab(2, 103, "Gamma", true),
-            make_tab(3, 104, "Delta", false),
+            make_tab(0, 0, "Alpha", false),
+            make_tab(1, 1, "Beta", false),
+            make_tab(2, 2, "Gamma", true),
+            make_tab(3, 3, "Delta", false),
+        ]);
+        assert_eq!(tab_names(&plugin), vec!["Gamma", "Alpha", "Beta", "Delta"]);
+
+        // Switching focus to another tab (another TabUpdate) must NOT snap order back
+        plugin.sync_tabs_with_custom_order(vec![
+            make_tab(0, 0, "Alpha", true),
+            make_tab(1, 1, "Beta", false),
+            make_tab(2, 2, "Gamma", false),
+            make_tab(3, 3, "Delta", false),
         ]);
         assert_eq!(tab_names(&plugin), vec!["Gamma", "Alpha", "Beta", "Delta"]);
 
@@ -6603,5 +6844,112 @@ mod tests {
         );
         assert!(plugin.tab_drag.is_none());
         assert_eq!(tab_names(&plugin), vec!["Alpha", "Beta", "Delta", "Gamma"]);
+    }
+
+    #[test]
+    fn shrink_and_grow_traverse_two_extra_fixed_tiers_before_slim_collapse() {
+        let mut plugin = VerticalTabsPlugin::default();
+        plugin.ensure_initialized();
+        plugin.permissions_granted = true;
+        plugin.tabs = vec![TabInfo {
+            position: 0,
+            tab_id: 1,
+            name: "PowerShell".to_string(),
+            active: true,
+            display_area_columns: 250,
+            ..Default::default()
+        }];
+        plugin.slots.insert(1, SlotState::new(SlotRole::Slim));
+        plugin.slots.insert(2, SlotState::new(SlotRole::Narrow));
+        plugin.slots.insert(3, SlotState::new(SlotRole::Medium));
+        let mut main = SlotState::new_with_base(SlotRole::Main, 8);
+        main.cols = 20;
+        main.current_steps = 0;
+        plugin.slots.insert(4, main);
+        for id in [1, 2, 3, 4] {
+            plugin.slot_to_tab_id.insert(id, 1);
+            if let Some(s) = plugin.slots.get_mut(&id) {
+                s.rows = 12;
+            }
+        }
+        plugin.shared_resize_steps = Some(0);
+        plugin.shared_main_percent = Some(8);
+
+        assert_eq!(plugin.sidebar_tier, SidebarTier::Main);
+        assert_eq!(plugin.active_visible_role(), SlotRole::Main);
+
+        // 1st [-] at Main floor (20 cols) -> Medium (16 cols), NOT collapsed
+        assert!(!plugin.shrink_all_main_slots(4));
+        assert!(!plugin.collapsed);
+        assert_eq!(plugin.sidebar_tier, SidebarTier::Medium);
+        assert_eq!(plugin.active_visible_role(), SlotRole::Medium);
+
+        // Medium renders [|<], [-], [+] cleanly
+        let medium_frame =
+            plugin.render_frame_for_slot(12, MEDIUM_SIDEBAR_WIDTH, SlotRole::Medium, None);
+        assert!(medium_frame.contains("[|<]"));
+        assert!(medium_frame.contains("[-]"));
+        assert!(medium_frame.contains("[+]"));
+
+        // 2nd [-] at Medium (16 cols) -> Narrow (12 cols), NOT collapsed
+        assert!(!plugin.shrink_all_main_slots(3));
+        assert!(!plugin.collapsed);
+        assert_eq!(plugin.sidebar_tier, SidebarTier::Narrow);
+        assert_eq!(plugin.active_visible_role(), SlotRole::Narrow);
+
+        // Narrow renders [<], [-], [+] cleanly
+        let narrow_frame =
+            plugin.render_frame_for_slot(12, NARROW_SIDEBAR_WIDTH, SlotRole::Narrow, None);
+        assert!(narrow_frame.contains("[<]"));
+        assert!(narrow_frame.contains("[-]"));
+        assert!(narrow_frame.contains("[+]"));
+
+        // 3rd [-] at Narrow (12 cols) -> Slim (7 cols, collapsed)
+        assert!(plugin.shrink_all_main_slots(2));
+        assert!(plugin.collapsed);
+        assert_eq!(plugin.sidebar_tier, SidebarTier::Narrow);
+        assert_eq!(plugin.active_visible_role(), SlotRole::Slim);
+
+        // [>|] restores last non-collapsed tier (Narrow)
+        plugin.set_collapsed(false);
+        assert!(!plugin.collapsed);
+        assert_eq!(plugin.sidebar_tier, SidebarTier::Narrow);
+        assert_eq!(plugin.active_visible_role(), SlotRole::Narrow);
+
+        // [+] from Narrow -> Medium -> Main (floor, step 0) -> Main (step 1, +5%)
+        plugin.grow_all_main_slots(2);
+        assert_eq!(plugin.sidebar_tier, SidebarTier::Medium);
+        assert_eq!(plugin.active_visible_role(), SlotRole::Medium);
+
+        plugin.grow_all_main_slots(3);
+        assert_eq!(plugin.sidebar_tier, SidebarTier::Main);
+        assert_eq!(plugin.active_visible_role(), SlotRole::Main);
+        assert_eq!(plugin.shared_resize_steps, Some(0));
+
+        plugin.grow_all_main_slots(4);
+        assert_eq!(plugin.sidebar_tier, SidebarTier::Main);
+        assert_eq!(plugin.shared_resize_steps, Some(1));
+        assert_eq!(plugin.effective_sidebar_percent(), 13);
+
+        // Ghost clicks on inactive roles (e.g., Main while Medium is active) are ignored
+        plugin.switch_to_tier(SidebarTier::Medium, false);
+        let main_ctrl = control_bar_layout(content_width(20), false);
+        assert_eq!(
+            plugin.handle_control_bar_click(4, SlotRole::Main, 20, main_ctrl, main_ctrl.shrink_start),
+            RenderResponse::Nothing
+        );
+        assert_eq!(plugin.sidebar_tier, SidebarTier::Medium);
+
+        // Persisted state preserves width_tier across serialize/parse and apply
+        let saved = plugin.build_persisted_state();
+        assert_eq!(saved.width_tier, Some(SidebarTier::Medium));
+        let kdl = serialize_persisted_state_kdl(&saved);
+        assert!(kdl.contains("// width_tier=medium"));
+        let parsed = parse_persisted_state_kdl(&kdl);
+        assert_eq!(parsed.width_tier, Some(SidebarTier::Medium));
+
+        plugin.sidebar_tier = SidebarTier::Main;
+        plugin.apply_loaded_persisted_state(parsed, kdl);
+        assert_eq!(plugin.sidebar_tier, SidebarTier::Medium);
     }
 }
